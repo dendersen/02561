@@ -179,7 +179,7 @@ async function main()
   device.queue.submit([encoder.finish()]);
   
   compute(device, pipelineCompute);
-  drawCount = new Number(100, false, "Draw Count", undefined, numSplats, 0);
+  drawCount = new Number(100, false, "splats to draw", "total splat count: " + numSplats, numSplats, 1);
 
   requestAnimationFrame(nextTimestamp =>
     render(device, context, pipelineCompute, pipelineRender, nextTimestamp)
@@ -210,7 +210,7 @@ function compute(device, pipelineCompute) {
   device.queue.submit([encoder.finish()]);
 }
 
-function render(device, context, pipelineCompute, pipelineRender, timestamp) {
+function framerate(timestamp) {
   const seconds = timestamp / 1000;
   const frameRate = oldTime === 0 ? 0 : 1 / (seconds - oldTime);
   document.getElementById("frameRate").textContent =
@@ -218,8 +218,10 @@ function render(device, context, pipelineCompute, pipelineRender, timestamp) {
       ? (Math.floor(frameRate * 10) / 10).toString()
       : Math.floor(frameRate).toString();
   oldTime = seconds;
-  
-  let update = camera.hasUpdate()
+}
+
+function render(device, context, pipelineCompute, pipelineRender, timestamp) {
+  framerate(timestamp);
   device.queue.writeBuffer(cameraBuffer, 0, camera.Get());
   compute(device, pipelineCompute);
   const encoder = device.createCommandEncoder();
