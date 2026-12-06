@@ -158,12 +158,14 @@ class DropDown extends Source {
 }
 
 class Number extends Source {
-  constructor(value, isFloat = false, name = undefined, description = undefined){
+  constructor(value, isFloat = false, name = undefined, description = undefined, max = undefined, min = undefined){
     super();
     this.isFloat = isFloat;
     this.input = document.createElement("input");
     this.input.type = "number";
     this.input.value = value;
+    this.max = max;
+    this.min = min;
     this.mem = value;
     this.updated = false;
     this.onChange = () => {this.updated = true;};
@@ -182,6 +184,14 @@ class Number extends Source {
     let temp = this.isFloat ? parseFloat(this.input.value) : parseInt(this.input.value);
     if (isNaN(temp)) {
       return this.mem;
+    }
+    if (this.max !== undefined && temp > this.max) {
+      temp = this.max;
+      this.input.value = this.max;
+    }
+    if (this.min !== undefined && temp < this.min) {
+      temp = this.min;
+      this.input.value = this.min;
     }
     this.mem = temp;
     return temp;
@@ -231,14 +241,24 @@ class timeDependentSource extends Source {
     this.useDelta = useDelta;
     this.inSeconds = inSeconds;
     this.lastCall = performance.now();
+    this.mem = null
   }
   Get(){
     return this.Generate();
   }
   hasUpdate() {
-    return true;
+    let out = this.calculate();
+    if (Array.isArray(out)) {
+      return out.some((val, i) => val != this.mem[i]);
+    }
+    return out != this.mem;
   }
   Generate() {
+    this.mem = this.calculate();
+    this.lastCall = performance.now();
+    return this.mem;
+  }
+  calculate() {
     const now = performance.now();
     let delta = now;
     if (this.useDelta) {
@@ -246,8 +266,8 @@ class timeDependentSource extends Source {
     }else{
       delta = now / (this.inSeconds ? 1000 : 1);
     }
-    this.lastCall = now;
-    return this.timeFunc(delta);
+    let out = this.timeFunc(delta);
+    return out;
   }
 }
 
@@ -319,7 +339,6 @@ class Camera extends Source{
     this.memory = undefined;
   }
   Get() {
-    console.log("Camera Get called");
     if (typeof(this.memory) === 'undefined') {
       return this.Generate();
     }
@@ -329,7 +348,6 @@ class Camera extends Source{
     return this.memory;
   }
   Generate() {
-    console.log("Camera Generate called");
     const cameraEye = vec3(this.eyePos.Get());
     const cameraView = lookAt(
       cameraEye,
@@ -345,7 +363,6 @@ class Camera extends Source{
     return this.memory;
   }
   hasUpdate() {
-    console.log("Camera hasUpdate called");
     return (
       this.eyePos.hasUpdate() ||
       this.viewDirection.hasUpdate() ||
@@ -380,7 +397,6 @@ class Texture extends Source{
     this.bitmapPath = undefined;
   }
   Get() {
-    console.log("Texture Get called");
     if (typeof(this.memory) === 'undefined') {
       return this.Generate();
     }
@@ -411,7 +427,6 @@ class Texture extends Source{
     const context = this.bitmap.getContext("2d");
     context.fillStyle = "#ffffff";
     context.fillRect(0, 0, 1, 1);
-    console.log("Fetching bitmap from path: " + path);
     this.isloadingBitmap = true;
     fetch(path)
       .then(response => {
@@ -532,7 +547,6 @@ class TextureSampler extends Source{
     this.memory = undefined;
   }
   Get() {
-    console.log("TextureSampler Get called");
     if (typeof(this.memory) === 'undefined') {
       return this.Generate();
     }
@@ -586,7 +600,6 @@ class TextureBindGroup extends Source{
     this.memory = undefined
   }
   Get() {
-    console.log("textureBindGroup Get called");
     if (typeof(this.memory) === 'undefined'){
       return this.Generate()
     }
