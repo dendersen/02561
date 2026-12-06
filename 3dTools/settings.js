@@ -43,7 +43,12 @@ class DocItem {
     this.name = name;
     this.description = description;
 
-    const optionsDiv = document.getElementById("settings");
+    let optionsDiv = document.getElementById("settings");
+    if (!optionsDiv) {
+      optionsDiv = document.createElement("div");
+      optionsDiv.id = "settings";
+      document.body.appendChild(optionsDiv);
+    }
 
     if (!(source instanceof HTMLElement)) {
       throw new Error("Source must be an instance of HTMLElement.");
@@ -219,7 +224,6 @@ class vecSources extends Source {
     this.sources.forEach(source => source.Delete());
   }
 }
-
 class timeDependentSource extends Source {
   constructor(timeFunc, useDelta = false, inSeconds = false){
     super();
@@ -624,3 +628,5 @@ class TextureBindGroup extends Source{
     this.textureView.Delete()
   }
 }
+
+console.log("Settings.js loaded");

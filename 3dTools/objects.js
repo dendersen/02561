@@ -351,3 +351,5 @@ class obj3D extends any3D{
     }
   }
 }
+
+console.log("Objects.js loaded");

@@ -163,4 +163,33 @@ async function main()
   pass.end();
   device.queue.submit([encoder.finish()])
   
+  const rotationSpeed = new Number(30, true, "degrees per second");
+  const cameraEye = new timeDependentSource(seconds => {
+    const angle = radians(seconds * rotationSpeed);
+    return vec3(3 * Math.sin(angle), 0, -3 * Math.cos(angle));
+  }, false, true);
+  const cameraDirection = new timeDependentSource(seconds => {
+    const angle = radians(seconds * rotationSpeed);
+    return vec3(-3 * Math.sin(angle), 0, 3 * Math.cos(angle));
+  }, false, true);
+  camera = new Camera(
+    cameraEye,
+    cameraDirection,
+    vec3(0, 1, 0),
+    new Projector(true, 45, canvas.width / canvas.height, 0.1, 10)
+  );
+
+  requestAnimationFrame(nextTimestamp =>
+    render(device, context, pipeline, nextTimestamp)
+  );
+}
+
+var camera;
+
+function render(device, context, pipeline, timestamp) {
+  device.queue.writeBuffer(uniformBuffer, 0, camera.Get());
+
+  requestAnimationFrame(nextTimestamp =>
+    render(device, context, pipeline, nextTimestamp)
+  );
 }

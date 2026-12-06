@@ -51,22 +51,36 @@ fn splat_3D_to_2D(
 
   let dx =  (rowX - ndc.x * rowW) * resolution.x / (2 * dc.w);
   let dy = -(rowY - ndc.y * rowW) * resolution.y / (2 * dc.w);
-  let a = dot(dx, covariance * dx);
+  let a = dot(dx, covariance * dx) + 0.0001;
   let b = dot(dx, covariance * dy);
-  let c = dot(dy, covariance * dy);
-  let radius = sqrt((a - c) * (a - c) + 4 * b * b);
-  let lambda1 = (a + c + radius) * 0.5;
-  let lambda2 = (a + c - radius) * 0.5;
-  
+  let c = dot(dy, covariance * dy) + 0.0001;
+  var radiusPrep = (a - c) * (a - c) + 4 * b * b;
+  if (radiusPrep <= 0.0) {
+    radiusPrep = 0.0;
+  }
+  let radius = sqrt(radiusPrep);
+  var lambda1 = (a + c + radius) * 0.5;
+  if (lambda1 < 0.0) {
+    lambda1 = 0.0;
+  }
+  var lambda2 = (a + c - radius) * 0.5;
+  if (lambda2 < 0.0) {
+    lambda2 = 0.0;
+  }
   splat2D.halfSideLengths = 3 * vec2f(sqrt(lambda1), sqrt(lambda2));
-  
-  let angle = 0.5 * atan2(2 * b, a - c);
+  var angle: f32 = 0.0;
+  if (a == c && b == 0){
+    angle = 0.0;
+  } else {
+    angle = 0.5 * atan2(2 * b, a - c);
+  }
+
   splat2D.direction1 = vec2f( cos(angle), sin(angle));
   splat2D.direction2 = vec2f(-sin(angle), cos(angle));
 
   let determinant = a * c - b * b;
   splat2D.conic = vec3f(c, -b, a) / determinant;
-
+  
   return splat2D;
 }
 
@@ -80,10 +94,29 @@ struct VSOut {
 };
 
 @vertex fn main_vs(
-  splat: Splat_3D,
+  splat: Splat_2D,
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32,
 ) -> VSOut {
+  let offsets = array<vec2f, 4>(
+    vec2f(-1.0, -1.0),
+    vec2f( 1.0, -1.0),  
+    vec2f(-1.0,  1.0),
+    vec2f( 1.0,  1.0),
+  );
+  let corner = offsets[vertexIndex] * splat.halfSideLengths;
+  let screenPosition = splat.inPos + corner.x * splat.direction1 + corner.y * splat.direction2;
+  // Screen coordinates have their origin at the top left, unlike NDC.
+  let ndc = screenPosition / resolution * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  var vsOut: VSOut;
+  vsOut.position = vec4f(ndc, splat.depth, 1.0);
+  vsOut.splatPosition = splat.inPos;
+  vsOut.color = splat.inColor;
+  vsOut.opacity = splat.opacity;
+  vsOut.conic = splat.conic;
+  vsOut.instanceIndex = instanceIndex;
+  return vsOut;
 }
-
 
 // Chris Wellons' bit scrambling function for 32-bit integers with low statistical bias
 // See: https://nullprogram.com/blog/2018/07/31/
