@@ -234,6 +234,7 @@ class vecSources extends Source {
     this.sources.forEach(source => source.Delete());
   }
 }
+
 class timeDependentSource extends Source {
   constructor(timeFunc, useDelta = false, inSeconds = false){
     super();
@@ -822,6 +823,129 @@ class TextureBindGroup extends Source{
     this.buffer.Delete()
     this.textureSampler.Delete()
     this.textureView.Delete()
+  }
+}
+
+class MouseEvent extends Source{
+  /**
+   *
+   * @param {doc id} targetName The ID of the target HTML element to attach mouse events to.
+   * @param {procedure} processFunc The function to handle mouse data.
+   * @param {boolean} cumulative Whether to automatically reset on each Get.
+   * @param {*} memory Initial persistent state, replaced by the result of processFunc on each Get.
+   *
+   * This class handles mouse events for the specified target element.
+   * the function creates the desired output based on the mouse events.
+   * The processFunc should accept an object containing the mouse event data.
+   * {
+   *   position: vec2,
+   *   delta: vec2,
+   *   clicked: boolean,
+   *   released: boolean,
+   *   held: boolean,
+   *   scrollUp: number,
+   *   scrollDown: number
+   *   memory: empty object or provided
+   * }
+   */
+  constructor(targetName, processFunc, cumulative = false, memory = {}){
+    super();
+    this.targetName = makeSource(targetName);
+    this.processFunc = makeSource(processFunc);
+    this.memory = undefined;
+    this.oldName = this.targetName.Get();
+    this.start(this.targetName.Get());
+    this.position = vec2(0, 0);
+    this.delta = vec2(0, 0);
+    this.oldPosition = vec2(0, 0);
+    addEventListener("mousedown", (event) => this.held = true);
+    addEventListener("mouseup", (event) => this.held = false);
+    this.held = false;
+    this.clicked = false;
+    this.released = false;
+    this.hasChange = false;
+    this.scrollUp = 0;
+    this.scrollDown = 0;
+    this.cumulative = cumulative;
+    this.memory = memory
+  }
+  mouseButton(event) {
+    this.hasChange = true;
+    if (event.type === "mousedown") {
+      this.clicked = true;
+      this.held = true;
+    } else if (event.type === "mouseup") {
+      this.released = true;
+      this.held = false;
+    }
+  }
+  mousemove(event) {
+    this.hasChange = true;
+    this.oldPosition = this.position;
+    this.position = vec2(event.clientX, event.clientY);
+    this.delta = subtract(this.position, this.oldPosition);
+  }
+  mouseWheel(event) {
+    this.hasChange = true;
+    if (event.deltaY < 0) {
+      this.scrollUp -= event.deltaY;
+    } else if (event.deltaY > 0) {
+      this.scrollDown += event.deltaY;
+    }
+  }
+  hasUpdate() {
+    return (
+      this.targetName.hasUpdate() ||
+      this.processFunc.hasUpdate() ||
+      this.hasChange
+    );
+  }
+  Get() {
+    if (this.oldName != this.targetName.Get()) {
+      this.remove(this.oldName);
+      this.start(this.targetName.Get());
+      this.oldName = this.targetName.Get();
+    }
+    this.memory = this.processFunc.Get()({
+      position: this.position,
+      delta: this.delta,
+      clicked: this.clicked,
+      released: this.released,
+      held: this.held,
+      scrollUp: this.scrollUp,
+      scrollDown: this.scrollDown,
+      memory: this.memory
+    });
+    if (!this.cumulative) {
+      this.Clear();
+    }
+    return this.memory;
+  }
+  remove(name) {
+    let doc = document.getElementById(name);
+    doc.removeEventListener("mousedown", (event) => this.mouseButton(event));
+    doc.removeEventListener("mouseup", (event) => this.mouseButton(event));
+    doc.removeEventListener("wheel", (event) => this.mouseWheel(event));
+    doc.removeEventListener("mousemove", (event) => this.mousemove(event));
+  }
+  start(name) {
+    let doc = document.getElementById(name);
+    doc.addEventListener("mousemove", (event) => this.mousemove(event));
+    doc.addEventListener("mousedown", (event) => this.mouseButton(event));
+    doc.addEventListener("mouseup", (event) => this.mouseButton(event));
+    doc.addEventListener("wheel", (event) => this.mouseWheel(event));
+  }
+  Clear() {
+    this.hasChange = false;
+    this.delta = vec2(0, 0);
+    this.clicked = false;
+    this.released = false;
+    this.scrollUp = 0;
+    this.scrollDown = 0;
+  }
+  Destroy() {
+    this.Clear();
+    this.remove(this.oldName)
   }
 }
 

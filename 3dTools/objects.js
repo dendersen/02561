@@ -142,44 +142,88 @@ class any3D{
     this.colorBuffer = null;
     this.texcoordBuffer = null;
   }
+  geometryHasChanged(){
+    if (!this.geometryCache) {
+      return true;
+    }
+    for (const name of ["vertexes", "colors", "faces", "texcoords"]) {
+      const data = this[name];
+      const cached = this.geometryCache[name];
+      if (data.length !== cached.lengths.length) {
+        return true;
+      }
+      let offset = 0;
+      for (let i = 0; i < data.length; i++) {
+        const row = data[i];
+        if (row.length !== cached.lengths[i]) {
+          return true;
+        }
+        for (let j = 0; j < row.length; j++) {
+          if (row[j] !== cached.values[offset++]) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  cacheGeometry(){
+    this.geometryCache = {};
+    for (const name of ["vertexes", "colors", "faces", "texcoords"]) {
+      const data = this[name];
+      const lengths = new Uint32Array(data.length);
+      let count = 0;
+      for (let i = 0; i < data.length; i++) {
+        lengths[i] = data[i].length;
+        count += lengths[i];
+      }
+      const values = new Float64Array(count);
+      let offset = 0;
+      for (let i = 0; i < data.length; i++) {
+        for (let j = 0; j < data[i].length; j++) {
+          values[offset++] = data[i][j];
+        }
+      }
+      this.geometryCache[name] = { lengths, values };
+    }
+  }
   drawTo(pass, pipeline){
-    if (this.positionBuffer) {
-      this.positionBuffer.destroy();
+    if (
+      !this.positionBuffer || !this.colorBuffer || !this.texcoordBuffer ||
+      this.geometryHasChanged()
+    ) {
+      const positions = [];
+      const colors = [];
+      const texcoords = [];
+      this.draw(positions, colors, texcoords);
+      const flatPositions = flatten(positions);
+      const flatColors = flatten(colors);
+      const flatTexcoords = flatten(texcoords);
+      for (const [name, data] of [
+        ["positionBuffer", flatPositions],
+        ["colorBuffer", flatColors],
+        ["texcoordBuffer", flatTexcoords],
+      ]) {
+        if (!this[name] || this[name].size !== data.byteLength) {
+          if (this[name]) {
+            this[name].destroy();
+          }
+          this[name] = this.device.createBuffer({
+            size: data.byteLength,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+          });
+        }
+        this.device.queue.writeBuffer(this[name], 0, data);
+      }
+      this.drawVertexCount = positions.length;
+      this.cacheGeometry();
     }
-    if (this.colorBuffer) {
-      this.colorBuffer.destroy();
-    }
-    if (this.texcoordBuffer) {
-      this.texcoordBuffer.destroy();
-    }
-    const positions = []
-    const colors = [];
-    const texcoords = [];
-    this.draw(positions, colors, texcoords);
-    const flatPositions = flatten(positions);
-    const flatColors = flatten(colors);
-    const flatTexcoords = flatten(texcoords);
-    this.positionBuffer = this.device.createBuffer({
-      size: flatPositions.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-    this.colorBuffer = this.device.createBuffer({
-      size: flatColors.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-    this.texcoordBuffer = this.device.createBuffer({
-      size: flatTexcoords.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(this.positionBuffer, 0, flatPositions);
-    this.device.queue.writeBuffer(this.colorBuffer, 0, flatColors);
-    this.device.queue.writeBuffer(this.texcoordBuffer, 0, flatTexcoords);
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, this.textureBindGroup.Get());
     pass.setVertexBuffer(0, this.positionBuffer);
     pass.setVertexBuffer(1, this.colorBuffer);
     pass.setVertexBuffer(2, this.texcoordBuffer);
-    pass.draw(positions.length);
+    pass.draw(this.drawVertexCount);
   }
 }
 
@@ -346,6 +390,10 @@ class sphere3D extends any3D {
     this.faces = geometry.faces;
     this.texcoords = geometry.texcoords;
     this.divisions = target;
+  }
+  drawTo(pass, pipeline){
+    this.draw();
+    super.drawTo(pass, pipeline);
   }
   draw(position_array = undefined, color_array = undefined, texcoord_array = undefined) {
     let updated = false;
