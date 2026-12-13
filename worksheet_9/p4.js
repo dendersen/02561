@@ -26,6 +26,7 @@ var groundDepthBindGroup;
 var groundDepthPositionBuffer;
 var shadowUniformBuffer;
 var shadowBindGroup;
+var shadowRadius;
 
 async function main() {
   console.log("Loading teapot model...");
@@ -54,9 +55,9 @@ async function main() {
   if (!shaderResponse.ok) {
     throw new Error(`Failed to load p4.wgsl: ${shaderResponse.status}`);
   }
-  const shadowShaderResponse = await fetch("shadow.wgsl");
+  const shadowShaderResponse = await fetch("shadow-pcf.wgsl");
   if (!shadowShaderResponse.ok) {
-    throw new Error(`Failed to load shadow.wgsl: ${shadowShaderResponse.status}`);
+    throw new Error(`Failed to load shadow-pcf.wgsl: ${shadowShaderResponse.status}`);
   }
   const shadowCode = await shadowShaderResponse.text();
   const wgslcode = await shaderResponse.text() + "\n" + shadowCode;
@@ -236,7 +237,7 @@ async function main() {
     usage: GPUTextureUsage.RENDER_ATTACHMENT,
   });
   shadowUniformBuffer = device.createBuffer({
-    size: sizeof["mat4"],
+    size: sizeof["mat4"] + sizeof["vec4"],
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   shadowBindGroup = device.createBindGroup({
@@ -300,6 +301,13 @@ async function main() {
   shininess = new Slider(1, 128, 32, 1, false, "s");
   Le = new Slider(0, 2, 1, 0.01, true, "Le");
   La = new Slider(0, 1, 0.3, 0.01, true, "La");
+  shadowRadius = new DropDown(
+    [0, 1, 2, 3, 4], 1, "Shadow antialiasing",
+    "Larger kernels soften shadows but cost more."
+  );
+  Array.from(shadowRadius.input.options).forEach((option, radius) => {
+    option.textContent = radius === 0 ? "Off" : `${2 * radius + 1}x${2 * radius + 1}`;
+  });
   document.getElementById("motionToggle").addEventListener("click", event => {
     motionEnabled = !motionEnabled;
     event.currentTarget.textContent = motionEnabled ? "Stop motion" : "Start motion";
@@ -453,6 +461,9 @@ async function render(
   const cameraEye = vec3(camera.eyePos.Get());
   const lightViewProjection = lightCamera.Get();
   device.queue.writeBuffer(shadowUniformBuffer, 0, lightViewProjection);
+  device.queue.writeBuffer(
+    shadowUniformBuffer, sizeof["mat4"], new Uint32Array([Number(shadowRadius.Get())])
+  );
   device.queue.writeBuffer(teapotDepthUniformBuffer, 0, lightViewProjection);
   device.queue.writeBuffer(
     teapotDepthUniformBuffer, sizeof["mat4"], flatten(modelMatrix)
