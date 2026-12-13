@@ -91,8 +91,8 @@ class Slider extends Source {
     this.input.type = "range";
     this.input.min = start;
     this.input.max = end;
-    this.input.value = init;
     this.input.step = step;
+    this.input.value = init;
     this.updated = false;
     this.onChange = () => {this.updated = true;};
     this.input.addEventListener("input", () => {
