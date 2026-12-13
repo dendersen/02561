@@ -3,11 +3,18 @@
 var canvasColor = vec4(0.3921, 0.5843, 0.9294, 1.0);
 var uniformBuffer = undefined;
 var camera;
+var cameraSpeed;
+var cameraAngle = 0;
 var kd;
 var ks;
 var shininess;
 var Le;
 var La;
+var teapotY = -1;
+var motionEnabled = false;
+var motionTime = 0;
+var lightAnimationEnabled = true;
+var lightAngle = 0;
 
 async function main() {
   console.log("Loading teapot model...");
@@ -39,6 +46,13 @@ async function main() {
   const wgslcode = await shaderResponse.text();
   const wgsl = device.createShaderModule({
     code: wgslcode
+  });
+  const groundShaderResponse = await fetch("ground.wgsl");
+  if (!groundShaderResponse.ok) {
+    throw new Error(`Failed to load ground.wgsl: ${groundShaderResponse.status}`);
+  }
+  const groundShader = device.createShaderModule({
+    code: await groundShaderResponse.text()
   });
 
   const positionBufferLayout = {
@@ -89,27 +103,50 @@ async function main() {
       depthCompare: "less",
     },
   });
+  const groundPipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: {
+      module: groundShader,
+      entryPoint: "main_vs",
+      buffers: [
+        {
+          arrayStride: sizeof["vec4"],
+          attributes: [{ format: "float32x3", offset: 0, shaderLocation: 0 }],
+        },
+        {
+          arrayStride: sizeof["vec4"],
+          attributes: [{ format: "float32x4", offset: 0, shaderLocation: 1 }],
+        },
+        {
+          arrayStride: sizeof["vec2"],
+          attributes: [{ format: "float32x2", offset: 0, shaderLocation: 2 }],
+        },
+      ],
+    },
+    fragment: {
+      module: groundShader,
+      entryPoint: "main_fs",
+      targets: [{ format: canvasFormat }],
+    },
+    primitive: {
+      topology: "triangle-list",
+      cullMode: "none",
+      frontFace: "ccw",
+    },
+    depthStencil: {
+      format: "depth24plus",
+      depthWriteEnabled: true,
+      depthCompare: "less",
+    },
+  });
 
-  const modelMatrix = mult(
-    translate(0, -1, -3),
-    scalem(0.25, 0.25, 0.25)
+  cameraSpeed = new Slider(0, 120, 30, 1, false, "Camera speed (degrees/s)");
+  const cameraEye = new timeDependentSource(() =>
+    vec3(3 * Math.sin(cameraAngle), 1, -3 - 3 * Math.cos(cameraAngle))
   );
-  const cameraEye = new timeDependentSource(seconds => {
-    const angle = radians(seconds * 30);
-    return vec3(
-      3 * Math.sin(angle),
-      -1,
-      -3 - 3 * Math.cos(angle)
-    );
-  }, false, true);
-  const cameraDirection = new timeDependentSource(seconds => {
-    const angle = radians(seconds * 30);
-    return vec3(
-      -3 * Math.sin(angle),
-      0,
-      3 * Math.cos(angle)
-    );
-  }, false, true);
+  const cameraDirection = new timeDependentSource(() =>
+    subtract(vec3(0, teapotY, -3), vec3(cameraEye.Get()))
+  );
   camera = new Camera(
     cameraEye,
     cameraDirection,
@@ -127,6 +164,51 @@ async function main() {
   shininess = new Slider(1, 128, 32, 1, false, "s");
   Le = new Slider(0, 2, 1, 0.01, true, "Le");
   La = new Slider(0, 1, 0.1, 0.01, true, "La");
+  document.getElementById("motionToggle").addEventListener("click", event => {
+    motionEnabled = !motionEnabled;
+    event.currentTarget.textContent = motionEnabled ? "Stop motion" : "Start motion";
+  });
+  document.getElementById("lightToggle").addEventListener("click", event => {
+    lightAnimationEnabled = !lightAnimationEnabled;
+    event.currentTarget.textContent = lightAnimationEnabled
+      ? "Stop light animation"
+      : "Start light animation";
+    event.currentTarget.setAttribute("aria-pressed", String(lightAnimationEnabled));
+  });
+
+  const groundUniformBuffer = createUniformBuffer(device);
+  const groundSampler = new TextureSampler(
+    device,
+    "clamp-to-edge",
+    "clamp-to-edge",
+    "linear",
+    "linear",
+    "linear",
+    1
+  );
+  const groundTexture = new Texture(device, "xamp23.png");
+  const groundTextureView = new TextureView(device, groundTexture);
+  const groundTextureBindGroup = new TextureBindGroup(
+    device,
+    groundPipeline,
+    groundUniformBuffer,
+    groundSampler,
+    groundTextureView
+  );
+  const ground = new Quad(
+    device,
+    groundPipeline,
+    [
+      vec4(-2, -1, -1, 1),
+      vec4(2, -1, -1, 1),
+      vec4(2, -1, -5, 1),
+      vec4(-2, -1, -5, 1),
+    ],
+    [vec3(1, 1, 1)],
+    undefined,
+    groundTextureBindGroup,
+    [vec2(0, 0), vec2(1, 0), vec2(1, 1), vec2(0, 1)]
+  );
 
   uniformBuffer = device.createBuffer({
     size: sizeof["mat4"] * 2 + sizeof["vec4"] * 7,
@@ -166,12 +248,14 @@ async function main() {
       device,
       context,
       pipeline,
+      groundPipeline,
+      ground,
+      groundUniformBuffer,
       bindGroup,
       positionBuffer,
       colorBuffer,
       normalBuffer,
       positions_org.length,
-      modelMatrix,
     )
   );
 }
@@ -185,15 +269,31 @@ async function render(
   device,
   context,
   pipeline,
+  groundPipeline,
+  ground,
+  groundUniformBuffer,
   bindGroup,
   positionBuffer,
   colorBuffer,
   normalBuffer,
   vertexCount,
-  modelMatrix,
   timestamp
 ) {
   const seconds = timestamp / 1000;
+  const deltaSeconds = oldTime === 0 ? 0 : seconds - oldTime;
+  cameraAngle = (cameraAngle + radians(deltaSeconds * cameraSpeed.Get())) %
+    (2 * Math.PI);
+  if (lightAnimationEnabled) {
+    lightAngle = (lightAngle + radians(deltaSeconds * 30)) % (2 * Math.PI);
+  }
+  if (motionEnabled) {
+    motionTime = (motionTime + deltaSeconds) % 6;
+  }
+  teapotY = -0.25 - 0.75 * Math.cos((2 * Math.PI * motionTime) / 6);
+  const modelMatrix = mult(
+    translate(0, teapotY, -3),
+    scalem(0.25, 0.25, 0.25)
+  );
   let frameRate = 1 / (seconds - oldTime);
   if (frameRate < 5) {
     frameRate = Math.floor(frameRate * 10) / 10;
@@ -203,13 +303,18 @@ async function render(
   document.getElementById("frameRate").textContent = frameRate;
   oldTime = seconds;
 
-  const cameraMatrix = transpose(mat4(...camera.Get()));
-  const cameraMvp = mult(cameraMatrix, modelMatrix);
-  device.queue.writeBuffer(uniformBuffer, 0, flatten(cameraMvp));
+  const cameraViewProjection = camera.Get();
+  device.queue.writeBuffer(uniformBuffer, 0, cameraViewProjection);
   device.queue.writeBuffer(uniformBuffer, sizeof["mat4"], flatten(modelMatrix));
+  device.queue.writeBuffer(groundUniformBuffer, 0, cameraViewProjection);
   const cameraEye = vec3(camera.eyePos.Get());
 
-  const lightDirection = new Float32Array(vec4(0.0, 0.0, -1.0, 0.0));
+  const lightPosition = new Float32Array(vec4(
+    2 * Math.cos(lightAngle),
+    2,
+    -2 + 2 * Math.sin(lightAngle),
+    1
+  ));
   const lightEmission = new Float32Array([
     Le.Get(), Le.Get(), Le.Get(), 0.0,
   ]);
@@ -228,7 +333,7 @@ async function render(
     cameraEye[0], cameraEye[1], cameraEye[2], 0.0,
   ]);
   const lightOffset = sizeof["mat4"] * 2;
-  device.queue.writeBuffer(uniformBuffer, lightOffset, lightDirection);
+  device.queue.writeBuffer(uniformBuffer, lightOffset, lightPosition);
   device.queue.writeBuffer(uniformBuffer, lightOffset + 16, lightEmission);
   device.queue.writeBuffer(uniformBuffer, lightOffset + 32, lightAmbient);
   device.queue.writeBuffer(uniformBuffer, lightOffset + 48, diffuseColor);
@@ -264,6 +369,7 @@ async function render(
     },
   });
 
+  ground.drawTo(pass, groundPipeline);
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, bindGroup);
   pass.setVertexBuffer(0, positionBuffer);
@@ -279,12 +385,14 @@ async function render(
       device,
       context,
       pipeline,
+      groundPipeline,
+      ground,
+      groundUniformBuffer,
       bindGroup,
       positionBuffer,
       colorBuffer,
       normalBuffer,
       vertexCount,
-      modelMatrix,
     )
   );
 }

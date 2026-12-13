@@ -7,7 +7,7 @@ struct VSOut {
 struct Uniforms {
   mvp: mat4x4f,
   model: mat4x4f,
-  lightDirection: vec4f,
+  lightPosition: vec4f,
   lightEmission: vec4f,
   lightAmbient: vec4f,
   diffuseColor: vec4f,
@@ -25,7 +25,7 @@ fn main_fs(
   @location(1) @interpolate(linear) normal: vec3f
 ) -> @location(0) vec4f {
   let surfaceNormal = normalize(normal);
-  let toLight = normalize(-uniforms.lightDirection.xyz);
+  let toLight = normalize(uniforms.lightPosition.xyz - worldPosition);
   let toEye = normalize(uniforms.eyePosition.xyz - worldPosition);
   let diffuseFactor = max(dot(surfaceNormal, toLight), 0.0);
   let reflectedLight = reflect(-toLight, surfaceNormal);
@@ -51,7 +51,7 @@ fn main_vs(
   let worldPosition = uniforms.model * inPos;
   let worldNormal = uniforms.model * vec4f(inNormal.xyz, 0.0);
   return VSOut(
-    uniforms.mvp * inPos,
+    uniforms.mvp * worldPosition,
     worldPosition.xyz,
     normalize(worldNormal.xyz)
   );
