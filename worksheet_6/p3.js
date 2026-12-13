@@ -69,7 +69,7 @@ async function main() {
   });
 
   const colors = [vec3(1, 1, 1)];
-  const subdivisionLevel = new Number(
+  const subdivisionLevel = new NumberSource(
     0,
     false,
     "Subdivision level"

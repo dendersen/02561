@@ -77,7 +77,14 @@ async function main() {
     'textures/cm_back.png', // POSITIVE_Z
     'textures/cm_front.png' // NEGATIVE_Z
   ];
-  const subdivisionLevel = new Number(
+  const cubeMapBindGroup = new TextureBindGroup(
+    device,
+    pipeline,
+    createUniformBuffer(device),
+    new TextureSampler(device, "clamp-to-edge", "clamp-to-edge", "linear", "linear", "linear", 1),
+    new TextureView(device, new CubeMapTexture(device, cubeMapTextures), "cube")
+  );
+  const subdivisionLevel = new NumberSource(
     0,
     false,
     "Subdivision level"
@@ -88,9 +95,11 @@ async function main() {
     vec3(0, 0, 0),
     1,
     colors,
-    cubeMapTextures,
+    undefined,
+    undefined,
     subdivisionLevel,
-    8
+    8,
+    cubeMapBindGroup
   );
   uniformBuffer = sphere.textureBindGroup.buffer.Get();
 

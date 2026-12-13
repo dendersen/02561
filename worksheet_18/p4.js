@@ -72,7 +72,7 @@ async function main()
   }
   numSplats = splats.count;
   console.log("Number of splats:", numSplats);
-  const rotationSpeed = new Number(0, true, "degrees per second");
+  const rotationSpeed = new NumberSource(0, true, "degrees per second");
   const cameraEye = new timeDependentSource(seconds => {
     const angle = radians(seconds * rotationSpeed.Get());
     const out = vec3(3 * Math.sin(angle), 0, -3 * Math.cos(angle));
@@ -179,7 +179,7 @@ async function main()
   device.queue.submit([encoder.finish()]);
   
   compute(device, pipelineCompute);
-  drawCount = new Number(100, false, "splats to draw", "total splat count: " + numSplats, numSplats, 1);
+  drawCount = new NumberSource(100, false, "splats to draw", "total splat count: " + numSplats, numSplats, 1);
 
   requestAnimationFrame(nextTimestamp =>
     render(device, context, pipelineCompute, pipelineRender, nextTimestamp)

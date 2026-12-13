@@ -142,7 +142,7 @@ class any3D{
 }
 
 class sphere3D extends any3D {
-  constructor(device, pipeline, center, radius, colors, texturePath = undefined, texcoords = [], initialSubdivides = 0, maxAnisotropy = 1) {
+  constructor(device, pipeline, center, radius, colors, texturePath = undefined, texcoords = [], initialSubdivides = 0, maxAnisotropy = 1, textureBindGroup = undefined) {
     const subdivisionSource = makeSource(initialSubdivides);
     const subdivisionLevel = subdivisionSource.Get();
     const geometry = sphere3D.createGeometry(
@@ -159,7 +159,7 @@ class sphere3D extends any3D {
       geometry.colors,
       geometry.faces,
       texturePath,
-      undefined,
+      textureBindGroup,
       geometry.texcoords
     );
     if (texturePath) {

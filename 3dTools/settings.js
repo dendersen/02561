@@ -157,7 +157,7 @@ class DropDown extends Source {
   }
 }
 
-class Number extends Source {
+class NumberSource extends Source {
   constructor(value, isFloat = false, name = undefined, description = undefined, max = undefined, min = undefined){
     super();
     this.isFloat = isFloat;
@@ -494,11 +494,184 @@ class Texture extends Source{
   }
 }
 
+class CubeMapTexture extends Source{
+  constructor(device, textureFrom, isBitmap = false){
+    super();
+    this.device = device;
+    this.textureFrom = makeSource(textureFrom);
+    this.isBitmap = makeSource(isBitmap);
+    this.memory = undefined;
+    this.bitmapUpdated = false;
+    this.bitmaps = [];
+    this.bitmapPaths = [];
+    this.bitmapLoading = [];
+    this.bitmapLoaded = [];
+    this.bitmapFailedPaths = [];
+    this.bitmapOwned = [];
+  }
+  Get() {
+    if (typeof(this.memory) === 'undefined' || this.hasUpdate()) {
+      return this.Generate();
+    }
+    return this.memory;
+  }
+  hasUpdate() {
+    return (
+      this.textureFrom.hasUpdate() ||
+      this.isBitmap.hasUpdate() ||
+      this.bitmapUpdated
+    );
+  }
+  __placeholderBitmap() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, 1, 1);
+    return canvas;
+  }
+  __bitmapsFromPaths(paths) {
+    paths.forEach((path, index) => {
+      if (
+        this.bitmapPaths[index] === path &&
+        (this.bitmapLoaded[index] || this.bitmapLoading[index] ||
+          this.bitmapFailedPaths[index] === path)
+      ) {
+        return;
+      }
+      if (this.bitmapOwned[index] && this.bitmaps[index] &&
+          typeof this.bitmaps[index].close === "function") {
+        this.bitmaps[index].close();
+      }
+      this.bitmapPaths[index] = path;
+      this.bitmapLoaded[index] = false;
+      this.bitmapFailedPaths[index] = undefined;
+      this.bitmapLoading[index] = true;
+      this.bitmaps[index] = this.__placeholderBitmap();
+      this.bitmapOwned[index] = false;
+      fetch(path)
+        .then(response => {
+          if (!response.ok) {
+            throw new Error(`Failed to load cubemap face ${path}: ${response.status}`);
+          }
+          return response.blob();
+        })
+        .then(blob => createImageBitmap(blob))
+        .then(bitmap => {
+          if (this.bitmapPaths[index] !== path) {
+            bitmap.close();
+            return;
+          }
+          this.bitmaps[index] = bitmap;
+          this.bitmapOwned[index] = true;
+          this.bitmapLoaded[index] = true;
+          this.bitmapUpdated = true;
+        })
+        .catch(error => {
+          if (this.bitmapPaths[index] === path) {
+            this.bitmapFailedPaths[index] = path;
+            console.error(error);
+          }
+        })
+        .finally(() => {
+          if (this.bitmapPaths[index] === path) {
+            this.bitmapLoading[index] = false;
+          }
+        });
+    });
+  }
+  Generate() {
+    const images = this.textureFrom.Get();
+    if (!Array.isArray(images) || images.length !== 6) {
+      throw new TypeError("A cubemap requires exactly six images ordered +X, -X, +Y, -Y, +Z, -Z.");
+    }
+
+    const isBitmap = this.isBitmap.Get();
+    if (isBitmap) {
+      this.bitmaps.forEach((bitmap, index) => {
+        if (this.bitmapOwned[index] && bitmap && typeof bitmap.close === "function") {
+          bitmap.close();
+        }
+      });
+      this.bitmaps = images;
+      this.bitmapLoaded = images.map(() => true);
+      this.bitmapOwned = images.map(() => false);
+    } else {
+      if (images.some(path => typeof path !== "string")) {
+        throw new TypeError("Cubemap image sources must be paths when isBitmap is false.");
+      }
+      this.__bitmapsFromPaths(images);
+    }
+
+    const allLoaded = this.bitmapLoaded.length === 6 &&
+      this.bitmapLoaded.every(Boolean);
+    let width = 1;
+    let height = 1;
+    if (allLoaded) {
+      if (this.bitmaps.some(bitmap =>
+        !bitmap || !Number.isFinite(bitmap.width) || !Number.isFinite(bitmap.height) ||
+        bitmap.width < 1 || bitmap.height < 1
+      )) {
+        throw new TypeError("Each cubemap face must be a valid image.");
+      }
+      width = this.bitmaps[0].width;
+      height = this.bitmaps[0].height;
+      if (
+        width !== height ||
+        this.bitmaps.some(bitmap => bitmap.width !== width || bitmap.height !== height)
+      ) {
+        throw new RangeError("Cubemap images must all have the same square dimensions.");
+      }
+    }
+
+    const texture = this.device.createTexture({
+      size: [width, height, 6],
+      mipLevelCount: numMipLevels(width, height),
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.bitmaps.forEach((bitmap, layer) => {
+      this.device.queue.copyExternalImageToTexture(
+        { source: bitmap, flipY: true },
+        { texture, origin: { x: 0, y: 0, z: layer } },
+        [width, height, 1]
+      );
+    });
+    generateMipmap(this.device, texture);
+    if (this.memory) {
+      this.memory.destroy();
+    }
+    this.bitmapUpdated = false;
+    this.memory = texture;
+    return this.memory;
+  }
+  Delete() {
+    this.bitmapPaths = [];
+    this.bitmaps.forEach((bitmap, index) => {
+      if (this.bitmapOwned[index] && bitmap && typeof bitmap.close === "function") {
+        bitmap.close();
+      }
+    });
+    this.bitmaps = [];
+    this.bitmapOwned = [];
+    if (this.memory) {
+      this.memory.destroy();
+      this.memory = undefined;
+    }
+    this.textureFrom.Delete();
+    this.isBitmap.Delete();
+  }
+}
+
 class TextureView extends Source{
-  constructor(device, texture){
+  constructor(device, texture, dimension = "2d"){
     super();
     this.device = device;
     this.texture = makeSource(texture);
+    this.dimension = dimension;
     this.memory = undefined;
   }
   Get() {
@@ -514,7 +687,12 @@ class TextureView extends Source{
     return this.texture.hasUpdate();
   }
   Generate() {
-    this.memory = this.texture.Get().createView();
+    const viewDescriptor = { dimension: this.dimension };
+    if (this.dimension === "cube") {
+      viewDescriptor.baseArrayLayer = 0;
+      viewDescriptor.arrayLayerCount = 6;
+    }
+    this.memory = this.texture.Get().createView(viewDescriptor);
     return this.memory;
   }
   Delete() {

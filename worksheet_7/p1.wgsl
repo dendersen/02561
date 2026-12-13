@@ -17,7 +17,7 @@ var<uniform> uniforms: Uniforms;
 var textureSampler: sampler;
 
 @group(0) @binding(2)
-var diffuseTexture: texture_2d<f32>;
+var diffuseTexture: texture_cube<f32>;
 
 @vertex
 fn main_vs(@location(0) inPos: vec4f) -> VSOut {
@@ -33,18 +33,7 @@ fn main_fs(
   @location(0) @interpolate(perspective) normal: vec3f
 ) -> @location(0) vec4f {
   let direction = normalize(normal);
-  let pi = 3.141592653589793;
-  let texcoord = vec2f(
-    atan2(direction.z, direction.x) / (2.0 * pi) + 0.5,
-    asin(clamp(direction.y, -1.0, 1.0)) / pi + 0.5
-  );
-  let dx = dpdx(texcoord);
-  let dy = dpdy(texcoord);
-  let wrappedDx = vec2f(dx.x - round(dx.x), dx.y);
-  let wrappedDy = vec2f(dy.x - round(dy.x), dy.y);
-  let kd = textureSampleGrad(
-    diffuseTexture, textureSampler, texcoord, wrappedDx, wrappedDy
-  );
+  let kd = textureSample(diffuseTexture, textureSampler, direction);
   let toLight = normalize(-uniforms.lightDirection.xyz);
   let diffuse = uniforms.lightEmission.xyz * max(dot(direction, toLight), 0.0);
   return vec4f(kd.rgb * (uniforms.lightAmbient.xyz + diffuse), kd.a);
