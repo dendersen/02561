@@ -36,5 +36,5 @@ fn main_fs(
   let kd = textureSample(diffuseTexture, textureSampler, direction);
   let toLight = normalize(-uniforms.lightDirection.xyz);
   let diffuse = uniforms.lightEmission.xyz * max(dot(direction, toLight), 0.0);
-  return vec4f(kd.rgb * (uniforms.lightAmbient.xyz + diffuse), kd.a);
+  return vec4f(kd.rgb/* * (uniforms.lightAmbient.xyz + diffuse)*/, kd.a);
 }

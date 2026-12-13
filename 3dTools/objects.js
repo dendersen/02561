@@ -2,7 +2,7 @@ var DefaultTextureGroup = undefined;
 
 function createUniformBuffer(device){
   let uniformBuffer = device.createBuffer({
-    size: sizeof['mat4'] + sizeof['vec4'] * 7,
+    size: sizeof['mat4'] * 2 + sizeof['vec4'] * 5,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   return uniformBuffer;
@@ -138,16 +138,60 @@ class any3D{
     console.log("vertex count after cleanup: " + uniqueVertexes.length);
     this.vertexes = uniqueVertexes;
     this.colors = colors;
+    this.positionBuffer = null;
+    this.colorBuffer = null;
+    this.texcoordBuffer = null;
+  }
+  drawTo(pass, pipeline){
+    if (this.positionBuffer) {
+      this.positionBuffer.destroy();
+    }
+    if (this.colorBuffer) {
+      this.colorBuffer.destroy();
+    }
+    if (this.texcoordBuffer) {
+      this.texcoordBuffer.destroy();
+    }
+    const positions = []
+    const colors = [];
+    const texcoords = [];
+    this.draw(positions, colors, texcoords);
+    const flatPositions = flatten(positions);
+    const flatColors = flatten(colors);
+    const flatTexcoords = flatten(texcoords);
+    this.positionBuffer = this.device.createBuffer({
+      size: flatPositions.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.colorBuffer = this.device.createBuffer({
+      size: flatColors.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.texcoordBuffer = this.device.createBuffer({
+      size: flatTexcoords.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.positionBuffer, 0, flatPositions);
+    this.device.queue.writeBuffer(this.colorBuffer, 0, flatColors);
+    this.device.queue.writeBuffer(this.texcoordBuffer, 0, flatTexcoords);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.textureBindGroup.Get());
+    pass.setVertexBuffer(0, this.positionBuffer);
+    pass.setVertexBuffer(1, this.colorBuffer);
+    pass.setVertexBuffer(2, this.texcoordBuffer);
+    pass.draw(positions.length);
   }
 }
 
 class sphere3D extends any3D {
   constructor(device, pipeline, center, radius, colors, texturePath = undefined, texcoords = [], initialSubdivides = 0, maxAnisotropy = 1, textureBindGroup = undefined) {
+    const radiusSource = makeSource(radius);
+    const radiusValue = radiusSource.Get();
     const subdivisionSource = makeSource(initialSubdivides);
     const subdivisionLevel = subdivisionSource.Get();
     const geometry = sphere3D.createGeometry(
       center,
-      radius,
+      radiusValue,
       colors,
       subdivisionLevel,
       texcoords
@@ -168,13 +212,17 @@ class sphere3D extends any3D {
       );
     }
     this.center = center;
-    this.radius = radius;
+    this.radius = radiusValue;
+    this.radiusSource = radiusSource;
     this.baseColors = geometry.baseColors;
     this.baseTexcoords = texcoords;
     this.subdivisionSource = subdivisionSource;
     this.divisions = subdivisionLevel;
   }
   static createGeometry(center, radius, colors, subdivisions, texcoords) {
+    if (typeof radius !== "number" || !isFinite(radius) || radius <= 0) {
+      throw new RangeError("Sphere radius must be a positive finite number.");
+    }
     if (
       typeof subdivisions !== "number" ||
       !isFinite(subdivisions) ||
@@ -219,7 +267,7 @@ class sphere3D extends any3D {
       : initialVertices.map(vertex =>
         vec2((vertex[0] + 4) / 8, (-vertex[2] - 1) / 20)
       );
-    let triangles = [
+      let triangles = [
       [[0, 1, 2], [0, 1, 2]],
       [[0, 2, 3], [0, 2, 3]],
       [[0, 3, 1], [0, 3, 1]],
@@ -229,7 +277,7 @@ class sphere3D extends any3D {
       colors: colorIndices.map(index => baseColors[index]),
       texcoords: indices.map(index => initialTexcoords[index]),
     }));
-
+    
     for (let level = 0; level < subdivisions; level++) {
       const nextTriangles = [];
       for (const triangle of triangles) {
@@ -301,6 +349,18 @@ class sphere3D extends any3D {
   }
   draw(position_array = undefined, color_array = undefined, texcoord_array = undefined) {
     let updated = false;
+    const radius = this.radiusSource.Get();
+    if (typeof radius !== "number" || !isFinite(radius) || radius <= 0) {
+      throw new RangeError("Sphere radius must be a positive finite number.");
+    }
+    if (radius !== this.radius) {
+      const ratio = radius / this.radius;
+      this.vertexes = this.vertexes.map(vertex =>
+        add(this.center, scale(ratio, subtract(vertex, this.center)))
+      );
+      this.radius = radius;
+      updated = true;
+    }
     if (this.subdivisionSource.hasUpdate()) {
       const target = this.subdivisionSource.Get();
       if (target !== this.divisions) {
@@ -349,6 +409,36 @@ class obj3D extends any3D{
     for (let i = 0; i < colors.length;) {
       this.colors.push(vec4(colors[i++],colors[i++],colors[i++],colors[i++]));
     }
+  }
+}
+
+class Triangle extends any3D {
+  constructor(device, pipeline, vertices, colors = undefined, texturePath = undefined, textureBindGroup = undefined, texcoords = []) {
+    super(device, pipeline,vertices, colors, [[0, 1, 2]], texturePath, textureBindGroup, texcoords);
+    if (vertices.length !== 3) {
+      throw new Error("Triangle must have exactly 3 vertices.");
+    }
+  }
+}
+
+class Quad extends any3D {
+  constructor(device, pipeline, vertices, colors = undefined, texturePath = undefined, textureBindGroup = undefined, texcoords = []) {
+    super(device, pipeline, vertices, colors, [[0, 1, 2], [2, 3, 0]], texturePath, textureBindGroup, texcoords);
+    if (vertices.length !== 4) {
+      throw new Error("Quad must have exactly 4 vertices.");
+    }
+  }
+}
+
+class Background extends Quad {
+  constructor(device, pipeline, colors = [vec3(1,1,1)], texturePath = undefined, textureBindGroup = undefined) {
+    const vertices = [
+      vec4(1, -1, 0.999, 1),
+      vec4(-1, -1, 0.999, 1),
+      vec4(-1, 1, 0.999, 1),
+      vec4(1, 1, 0.999, 1),
+    ];
+    super(device, pipeline, vertices, colors, texturePath, textureBindGroup, []);
   }
 }
 

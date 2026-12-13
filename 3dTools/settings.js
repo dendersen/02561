@@ -673,6 +673,7 @@ class TextureView extends Source{
     this.texture = makeSource(texture);
     this.dimension = dimension;
     this.memory = undefined;
+    this.textureMemory = undefined;
   }
   Get() {
     if (typeof(this.memory) === 'undefined') {
@@ -684,7 +685,10 @@ class TextureView extends Source{
     return this.memory;
   }
   hasUpdate() {
-    return this.texture.hasUpdate();
+    return (
+      this.texture.hasUpdate() ||
+      this.texture.memory !== this.textureMemory
+    );
   }
   Generate() {
     const viewDescriptor = { dimension: this.dimension };
@@ -692,7 +696,8 @@ class TextureView extends Source{
       viewDescriptor.baseArrayLayer = 0;
       viewDescriptor.arrayLayerCount = 6;
     }
-    this.memory = this.texture.Get().createView(viewDescriptor);
+    this.textureMemory = this.texture.Get();
+    this.memory = this.textureMemory.createView(viewDescriptor);
     return this.memory;
   }
   Delete() {

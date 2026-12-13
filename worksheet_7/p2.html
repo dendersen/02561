@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Week 7, Part 2</title>
+    <script type="text/javascript" src="../MV.js"></script>
+    <script type="text/javascript" src="../3dTools/settings.js"></script>
+    <script type="text/javascript" src="../genmipmap.js"></script>
+    <script type="text/javascript" src="../3dTools/objects.js"></script>
+    <script type="text/javascript" src="p2.js"></script>
+  </head>
+  <body>
+    <canvas id="triple-canvas" width="512" height="512">
+      Please use a browser that supports HTML5 canvas.
+    </canvas>
+    <br>
+    <div id="settings"></div>
+    frame rate: <output id="frameRate">0</output><br>
+    face count: <output id="faces">0</output>
+    <p>
+      <strong>Sphere:</strong>
+      <br><code>M_mvp = P * V</code>
+      <br><code>Mtex = I</code>
+      <br><br><strong>Background:</strong>
+      <br><code>M_mvp = I</code>
+      <br><code>Mtex = R_view⁻¹ * P^-1</code>
+      <br><code>clip position --(P⁻¹)--> camera direction --(R_view⁻¹)--> world direction</code>
+      <br><br><strong>description:</strong>
+      <br>The inverse projection recovers cameraspace directions, inverse view rotation converts them to world-space directions without translation.
+    </p>
+    <br><br>
+    <a href="index.html">Back to Worksheet</a>
+  </body>
+</html>
