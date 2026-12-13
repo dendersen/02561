@@ -135,7 +135,7 @@ function quarternionFunc(event, canvas, speed){
   const state = event.memory;
   if (!event.held) {
     state.previous = null;
-    return state;
+    return state.orientation.apply(vec3(0, 0, 3));
   }
   const current = projectTrackball(event.position, canvas);
   if (state.previous !== null && !event.clicked) {
@@ -150,7 +150,7 @@ function quarternionFunc(event, canvas, speed){
     }
   }
   state.previous = current;
-  return state;
+  return state.orientation.apply(vec3(0, 0, 3));
 }
 
 async function setupCamera(){
@@ -159,7 +159,7 @@ async function setupCamera(){
   const speed = new Slider(0, 100, 50, 0.01, true, "move sensitivity");
   const orbitRotation = new MouseEvent("canvas", event => quarternionFunc(event, canvas, speed), false, {orientation, previous: null});
 
-  const cameraEye = new timeDependentSource(() => orbitRotation.Get().orientation.apply(vec3(0, 0, 3)));
+  const cameraEye = orbitRotation;
   const cameraDirection = new timeDependentSource(() => orientation.apply(vec3(0, 0, -1)));
   const cameraUp = new timeDependentSource(() => orientation.apply(vec3(0, 1, 0)));
   
@@ -169,25 +169,19 @@ async function setupCamera(){
     cameraDirection,
     cameraUp,
     new Projector(true, new MouseEvent("canvas", event => {
-      let p = event.memory;
+      let p = event.memory.fov;
       p -= event.scrollUp * scrollSpeed.Get() / 100;
       p += event.scrollDown * scrollSpeed.Get() / 100;
       if (p > 179)
         p = 179;
       if (p < 1)
         p = 1;
-      if (event.memory != p) {
-        console.log(event.memory + " -> " + p);
+      if (event.memory.fov != p) {
+        console.log(event.memory.fov + " -> " + p);
       }
-      event.memory = p;
+      event.memory.fov = p;
       return p;
-    }, false, 45), canvas.width / canvas.height, 0.1, 10)
-  );
-  camera.MVP_MATRIX = mat4(
-    1, 0, 0, 0,
-    0, 1, 0, 0,
-    0, 0, 0.5, 0.5,
-    0, 0, 0, 1
+    }, false, {fov: 45}), canvas.width / canvas.height, 0.1, 10)
   );
   return camera;
 }

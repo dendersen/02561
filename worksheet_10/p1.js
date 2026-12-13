@@ -1,6 +1,7 @@
 "use strict";
 
 var canvasColor = vec4(0.3921, 0.5843, 0.9294, 1.0);
+var canvas;
 var camera;
 var obj;
 var uniformBuffer;
@@ -21,7 +22,10 @@ async function setup() {
     throw new Error("No WebGPU adapter is available.");
   }
   const device = await adapter.requestDevice();
-  const canvas = document.getElementById("canvas");
+  canvas = document.getElementById("canvas");
+  if (!canvas) {
+    throw new Error('Canvas element "canvas" was not found.');
+  }
   const context = canvas.getContext("webgpu");
   if (!context) {
     throw new Error("Unable to create a WebGPU canvas context.");
@@ -120,40 +124,37 @@ async function makeObj(device, pipeline, bindGroup) {
 }
 
 async function setupCamera(){
-  const cameraEye = new timeDependentSource(seconds => {
-    const angle = radians(seconds * 0);
-    return vec3(3 * Math.sin(angle), 0, -3 * Math.cos(angle));
-  }, false, true);
-
   const speed = new Slider(0, 100, 50, 0.01, true, "move sensitivity");
-  const cameraDirection = new MouseEvent("canvas", event => {
-    let dir = event.memory;
+  const cameraEye = new MouseEvent(canvas.id, event => {
+    let dir = event.memory.direction;
     if (event.held){
-      dir = mult(rotateX( event.delta[1] * speed.Get() / 100), dir);
-      dir = mult(rotateY(-event.delta[0] * speed.Get() / 100), dir);
+      dir = mult(rotateX(event.delta[1] * speed.Get() / 10), dir);
+      dir = mult(rotateY(event.delta[0] * speed.Get() / 10), dir);
     }
-    return dir;
-  }, false, vec4(0, 0, 1, 0));
+    event.memory.direction = dir;
+    return scale(3, dir);
+  }, false, {direction: vec4(0, 0, 1, 0)});
+  const cameraDirection = new vecSources([cameraEye],(res) => negate(res[0]));
   
   const scrollSpeed = new Slider(0, 10, 3, 0.01, true, "scroll sensitivity");
   camera = new Camera(
     cameraEye,
     cameraDirection,
     vec3(0, 1, 0),
-    new Projector(true, new MouseEvent("canvas", event => {
-      let p = event.memory;
+    new Projector(true, new MouseEvent(canvas.id, event => {
+      let p = event.memory.fov;
       p -= event.scrollUp * scrollSpeed.Get() / 100;
       p += event.scrollDown * scrollSpeed.Get() / 100;
       if (p > 179)
         p = 179;
       if (p < 1)
         p = 1;
-      if (event.memory != p) {
-        console.log(event.memory + " -> " + p);
+      if (event.memory.fov != p) {
+        console.log(event.memory.fov + " -> " + p);
       }
-      event.memory = p;
+      event.memory.fov = p;
       return p;
-    }, false, 45), canvas.width / canvas.height, 0.1, 10)
+    }, false, {fov: 45}), canvas.width / canvas.height, 0.1, 10)
   );
   camera.MVP_MATRIX = mat4(
     1, 0, 0, 0,
@@ -168,7 +169,7 @@ async function main() {
   const { device, context, pipeline, uniformBuffer, bindGroup } = await setup();
   const obj = await makeObj(device, pipeline, bindGroup);
 
-  document.getElementById("verts").textContent = obj.faces.length;
+  document.getElementById("faces").textContent = obj.faces.length;
   camera = await setupCamera();
   kd = new Slider(0, 1, 0.8, 0.01, true, "kd");
   ks = new Slider(0, 1, 0.7, 0.01, true, "ks");

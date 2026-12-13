@@ -235,6 +235,47 @@ class vecSources extends Source {
   }
 }
 
+class Button extends Source {
+  constructor(clickFunc, callFunc, buttonText, name = "Button", description = undefined, memory = {}){
+    super();
+    this.clickFunc = makeSource(clickFunc);
+    this.callFunc = makeSource(callFunc);
+    this.button = document.createElement("button");
+    this.button.textContent = buttonText;
+    this.doc = new DocItem(this.button, name, description);
+    this.memory = memory;
+    this.clicked = false;
+    this.click = this.click.bind(this);
+    this.button.addEventListener("click", this.click);
+  }
+  Get() {
+    return this.Generate();
+  }
+  hasUpdate() {
+    return (
+      this.clicked ||
+      this.callFunc.hasUpdate() ||
+      this.memory !== undefined ||
+      this.clickFunc.hasUpdate()
+    );
+  }
+  Generate() {
+    let out = this.callFunc.Get()(this.memory);
+    this.clicked = false;
+    return out;
+  }
+  click(event) {
+    this.clicked = true;
+    let out = this.clickFunc.Get()(event, this.memory);
+    if (typeof(out) !== 'undefined') {
+      this.button.textContent = out;
+    }
+  }
+  Delete() {
+    this.button.removeEventListener("click", this.click);
+  }
+}
+
 class timeDependentSource extends Source {
   constructor(timeFunc, useDelta = false, inSeconds = false){
     super();
@@ -331,13 +372,14 @@ class Camera extends Source{
     0.0, 0.0, 1.0, 0.0,
     0.0, 0.0, 0.0, 1.0,
   )
-  constructor(eyePos, viewDirection, viewRotation, projector){
+  constructor(eyePos, viewDirection, viewRotation, projector, offset = vec3(0, 0, 0)){
     super();
     this.eyePos = makeSource(eyePos);
     this.viewDirection = makeSource(viewDirection);
     this.viewRotation = makeSource(viewRotation);
     this.projector = makeSource(projector);
     this.memory = undefined;
+    this.offset = makeSource(offset);
   }
   Get() {
     if (typeof(this.memory) === 'undefined') {
@@ -348,8 +390,11 @@ class Camera extends Source{
     }
     return this.memory;
   }
+  GetEye() {
+    return add(vec3(this.eyePos.Get()), vec3(this.offset.Get()));
+  }
   Generate() {
-    const cameraEye = vec3(this.eyePos.Get());
+    const cameraEye = this.GetEye();
     const cameraView = lookAt(
       cameraEye,
       add(cameraEye, vec3(this.viewDirection.Get())),
@@ -368,7 +413,8 @@ class Camera extends Source{
       this.eyePos.hasUpdate() ||
       this.viewDirection.hasUpdate() ||
       this.viewRotation.hasUpdate() ||
-      this.projector.hasUpdate()
+      this.projector.hasUpdate() ||
+      this.offset.hasUpdate()
     );
   }
   update(device){
@@ -382,6 +428,7 @@ class Camera extends Source{
     this.viewDirection.Delete()
     this.viewRotation.Delete()
     this.projector.Delete()
+    this.offset.Delete()
   }
 }
 
@@ -832,7 +879,7 @@ class MouseEvent extends Source{
    * @param {doc id} targetName The ID of the target HTML element to attach mouse events to.
    * @param {procedure} processFunc The function to handle mouse data.
    * @param {boolean} cumulative Whether to automatically reset on each Get.
-   * @param {*} memory Initial persistent state, replaced by the result of processFunc on each Get.
+   * @param {*} memory Persistent state for processFunc to mutate; its return value is the source output.
    *
    * This class handles mouse events for the specified target element.
    * the function creates the desired output based on the mouse events.
@@ -906,7 +953,7 @@ class MouseEvent extends Source{
       this.start(this.targetName.Get());
       this.oldName = this.targetName.Get();
     }
-    this.memory = this.processFunc.Get()({
+    let out = this.processFunc.Get()({
       position: this.position,
       delta: this.delta,
       clicked: this.clicked,
@@ -919,7 +966,7 @@ class MouseEvent extends Source{
     if (!this.cumulative) {
       this.Clear();
     }
-    return this.memory;
+    return out;
   }
   remove(name) {
     let doc = document.getElementById(name);
