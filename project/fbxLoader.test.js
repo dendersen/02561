@@ -1,5 +1,180 @@
 // AI made test scripts
 
+function runFBXProperties70UnfoldTests() {
+  function propertyNode(values) {
+    return {
+      properties: values.map(value => new FBX_propertyPrimitive("test", value)),
+      nodes: {}
+    }
+  }
+  const entries = [
+    ["Lcl Scaling", "Lcl Scaling", "", "A", 100, 0, 100],
+    ["Visible", "bool", "", "", false],
+    ["Original", "Compound", "", ""]
+  ]
+  const parent = {
+    nodes: { Properties70: [{ nodes: { P: entries.map(propertyNode) } }] }
+  }
+  const result = unfold("Properties70", parent)
+  if (JSON.stringify(result) !== JSON.stringify(entries)) {
+    throw new Error("Properties70 must preserve each property's metadata and values")
+  }
+  const empty = { nodes: { Properties70: [{ nodes: {} }] } }
+  if (JSON.stringify(unfold("Properties70", empty)) !== "[]") {
+    throw new Error("An empty Properties70 node must unfold to an empty list")
+  }
+  return { passed: true }
+}
+
+function runFBXGeometryModelTests() {
+  const props = values => values.map(value => new FBX_propertyPrimitive("test", value))
+  const geometry = id => ({ properties: props([id, "geometry", "Mesh"]), nodes: {} })
+  const model = (id, entries) => ({
+    properties: props([id, `model-${id}`, "Mesh"]),
+    nodes: entries === null ? {} : {
+      Properties70: [{ nodes: { P: entries.map(entry => ({ properties: props(entry), nodes: {} })) } }]
+    }
+  })
+  const connection = (kind, source, destination) => ({ properties: props([kind, source, destination]) })
+  const scale = ["Lcl Scaling", "Lcl Scaling", "", "A", 100, 100, 100]
+  const fbx = Object.create(FBX.prototype)
+  fbx.nodes = {
+    Objects: { nodes: { Geometry: [geometry(1n), geometry(2n)], Model: [model(3n, [scale]), model(4n, null)] } },
+    Connections: { nodes: { C: [connection("OO", 1n, 3n), connection("OO", 1n, 4n), connection("OP", 2n, 3n), connection("OO", 3n, 2n)] } }
+  }
+  const groups = fbx.getGeometry()[0]
+  if (groups[0].models.length !== 2 ||
+      groups[0].models[0].id !== 3n ||
+      JSON.stringify(groups[0].models[0].properties70[0]) !== JSON.stringify(scale) ||
+      groups[0].models[1].properties70 !== null ||
+      groups[1].models.length !== 0) {
+    throw new Error("Geometry must expose only its connected models and their properties")
+  }
+  return { passed: true }
+}
+
+function runFBXColorLayerTests() {
+  const node = value => ({ properties: [new FBX_propertyPrimitive("test", value)], nodes: {} })
+  const rgba = new Float64Array([0.1, 0.2, 0.3, 1])
+  const indices = new Int32Array([0])
+  const layer = {
+    properties: [new FBX_propertyPrimitive("test", 0)],
+    nodes: {
+      Name: [node("")],
+      MappingInformationType: [node("ByPolygonVertex")],
+      ReferenceInformationType: [node("IndexToDirect")],
+      Colors: [node(rgba)],
+      ColorIndex: [node(indices)]
+    }
+  }
+  const result = unfold("LayerElementColor", { nodes: { LayerElementColor: [layer] } })
+  if (result.length !== 1 || result[0].name !== "" ||
+      result[0].mapping !== "ByPolygonVertex" || result[0].reference !== "IndexToDirect" ||
+      result[0].colors !== rgba || result[0].colorIndex !== indices) {
+    throw new Error("Color layers must preserve mapping, reference, RGBA and index data")
+  }
+  return { passed: true }
+}
+
+function runFBXMaterialTests() {
+  const props = values => values.map(value => new FBX_propertyPrimitive("test", value))
+  const node = value => ({ properties: props([value]), nodes: {} })
+  const material = (id, color) => ({
+    properties: props([id, `material-${id}`, ""]),
+    nodes: { Properties70: [{ nodes: { P: [{ properties: props(["DiffuseColor", "Color", "", "", ...color]), nodes: {} }] } }] }
+  })
+  const geometry = {
+    properties: props([1n, "geometry", "Mesh"]),
+    nodes: { LayerElementMaterial: [{ nodes: {
+      MappingInformationType: [node("ByPolygon")],
+      ReferenceInformationType: [node("IndexToDirect")],
+      Materials: [node(new Int32Array([1, 0]))]
+    } }] }
+  }
+  const fbx = Object.create(FBX.prototype)
+  fbx.nodes = {
+    Objects: { nodes: {
+      Geometry: [geometry],
+      Model: [{ properties: props([2n, "model", "Mesh"]), nodes: {} }],
+      Material: [material(3n, [1, 0, 0]), material(4n, [0, 1, 0])]
+    } },
+    Connections: { nodes: { C: [[1n, 2n], [4n, 2n], [3n, 2n]].map(pair => ({ properties: props(["OO", ...pair]) })) } }
+  }
+  const group = fbx.getGeometry()[0][0]
+  if (group.models[0].materials.map(material => material.id).join(",") !== "4,3" ||
+      group.models[0].materials[0].properties70[0][5] !== 1 ||
+      group.layerelementmaterial[0].mapping !== "ByPolygon" ||
+      group.layerelementmaterial[0].materials.join(",") !== "1,0") {
+    throw new Error("Geometry must retain material slots and polygon assignments in connection order")
+  }
+  return { passed: true }
+}
+
+function runFBXDeformationTests() {
+  const props = values => values.map(value => new FBX_propertyPrimitive("test", value))
+  const field = value => [{ properties: props([value]), nodes: {} }]
+  const identity = new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+  const node = (id, name, type, nodes = {}) => ({ properties: props([id, name, type]), nodes })
+  const cluster = node(5n, "cluster", "Cluster", {
+    Indexes: field(new Int32Array([0, 1])),
+    Weights: field(new Float64Array([0.25, 0.75])),
+    Transform: field(identity),
+    TransformLink: field(identity)
+  })
+  const emptyCluster = node(7n, "empty", "Cluster", {
+    Transform: field(identity), TransformLink: field(identity)
+  })
+  const fbx = Object.create(FBX.prototype)
+  fbx.nodes = {
+    Objects: { nodes: {
+      Geometry: [node(1n, "mesh", "Mesh", { Vertices: field(new Float64Array([0, 0, 0, 1, 0, 0])) })],
+      Model: [node(2n, "rig", "Null"), node(3n, "bone", "LimbNode")],
+      Deformer: [node(4n, "skin", "Skin"), cluster, emptyCluster],
+      Pose: [node(6n, "bind", "BindPose", {
+        PoseNode: [{ properties: [], nodes: { Node: field(3n), Matrix: field(identity) } }]
+      })]
+    } },
+    Connections: { nodes: { C: [[3n, 2n], [4n, 1n], [5n, 4n], [3n, 5n], [7n, 4n], [3n, 7n]]
+      .map(pair => ({ properties: props(["OO", ...pair]) })) } }
+  }
+  const result = fbx.getDeformations()
+  const bone = result.bones.find(bone => bone.id === 3n)
+  const skin = result.skins[0]
+  if (bone.parentId !== 2n || result.bones.length !== 2 ||
+      skin.geometryIds[0] !== 1n || skin.clusters[0].boneId !== 3n ||
+      skin.clusters[0].indices.join(",") !== "0,1" ||
+      skin.clusters[0].weights.join(",") !== "0.25,0.75" ||
+      skin.clusters[0].transformLink !== identity ||
+      skin.clusters[1].indices.length !== 0 ||
+      result.bindPoses[0].nodes[0].modelId !== 3n ||
+      result.bindPoses[0].nodes[0].matrix !== identity) {
+    throw new Error("Deformations must preserve hierarchy, weights, empty clusters and bind matrices")
+  }
+  if (fbx.getGeometry()[0][0].skins[0].id !== 4n) {
+    throw new Error("Geometry must include its connected skin")
+  }
+  cluster.nodes.Weights = field(new Float64Array([1]))
+  let failed = false
+  try { fbx.getDeformations() } catch (error) {
+    failed = error.message.includes("indices or weights")
+  }
+  if (!failed) throw new Error("Mismatched cluster indices and weights must fail")
+  cluster.nodes.Weights = field(new Float64Array([0.25, 0.75]))
+  cluster.nodes.Indexes = field(new Int32Array([0, 2]))
+  failed = false
+  try { fbx.getDeformations() } catch (error) {
+    failed = error.message.includes("control-point indices")
+  }
+  if (!failed) throw new Error("Out-of-range skin control points must fail")
+  const empty = Object.create(FBX.prototype)
+  empty.nodes = { Objects: { nodes: {} } }
+  const unrigged = empty.getDeformations()
+  if (unrigged.bones.length || unrigged.skins.length || unrigged.bindPoses.length) {
+    throw new Error("Unrigged files must return empty deformation data")
+  }
+  return { passed: true }
+}
+
 // Load this script on project/index.html, then call runFBXLoaderTests().
 async function runFBXLoaderTests() {
   function assert(condition, message) {

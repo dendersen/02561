@@ -56,6 +56,7 @@ function __render(device, context, pipeline, timestamp, objects, camera) {
   const cameraMvp = camera.Get();
   for (let i = 0; i < objects.length; i++) {
     const drawable = objects[i];
+    device.queue.writeBuffer(drawable.getTextureBindGroup().getBuffer(), 0, cameraMvp);
     drawable.drawTo(pass, pipeline);
   }
   pass.end();

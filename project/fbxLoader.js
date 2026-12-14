@@ -228,12 +228,165 @@ class FBX{
   getObjects() {
     return this.nodes["Objects"];
   }
-  getVertexes() {
+  /**
+   * Extract skinning data without applying it. IDs stay BigInt.
+   * Cluster indices address original Geometry control points, before corner splitting.
+   * Matrices retain FBX's flat column-major layout, coordinate system and units.
+   */
+  getDeformations() {
+    const objects = this.getObjects().nodes;
+    const models = new Map((objects.Model || []).map(node => [node.properties[0].value, node]));
+    const geometries = new Map((objects.Geometry || []).map(node => [node.properties[0].value, node]));
+    const deformers = new Map((objects.Deformer || []).map(node => [node.properties[0].value, node]));
+    const children = new Map();
+    const parents = new Map();
+    for (const connection of this.nodes.Connections?.nodes.C || []) {
+      const [kind, source, destination] = connection.properties.map(property => property.value);
+      if (kind !== "OO") continue;
+      if (!children.has(destination)) children.set(destination, []);
+      if (!parents.has(source)) parents.set(source, []);
+      children.get(destination).push(source);
+      parents.get(source).push(destination);
+    }
+    const read = (node, key) => {
+      const entries = node.nodes[key];
+      if (!entries) return undefined;
+      if (entries.length !== 1 || entries[0].properties.length !== 1) {
+        throw new Error(`Invalid FBX deformation field ${key}.`);
+      }
+      return entries[0].properties[0].value;
+    };
+    const matrix = (node, key, required = true) => {
+      const value = read(node, key);
+      if (value === undefined && !required) return null;
+      if (!(value instanceof Float64Array) || value.length !== 16 || !value.every(Number.isFinite)) {
+        throw new Error(`Invalid FBX deformation matrix ${key}.`);
+      }
+      return value;
+    };
+    const boneIds = new Set();
+    const addBone = id => {
+      while (models.has(id) && !boneIds.has(id)) {
+        boneIds.add(id);
+        id = (parents.get(id) || []).find(parent => models.has(parent));
+      }
+    };
+    for (const [id, model] of models) {
+      if (model.properties[2].value === "LimbNode") addBone(id);
+    }
+    const skins = [];
+    for (const [id, skin] of deformers) {
+      if (skin.properties[2].value !== "Skin") continue;
+      const geometryIds = (parents.get(id) || []).filter(parent => geometries.has(parent));
+      if (geometryIds.length === 0) throw new Error(`FBX skin ${id} has no geometry.`);
+      const clusters = [];
+      for (const clusterId of children.get(id) || []) {
+        const cluster = deformers.get(clusterId);
+        if (!cluster || cluster.properties[2].value !== "Cluster") continue;
+        const links = (children.get(clusterId) || []).filter(child => models.has(child));
+        if (links.length !== 1) throw new Error(`FBX cluster ${clusterId} must link to one bone.`);
+        const indices = read(cluster, "Indexes");
+        const weights = read(cluster, "Weights");
+        if ((indices === undefined) !== (weights === undefined) ||
+            (indices !== undefined && (!(indices instanceof Int32Array) ||
+              !(weights instanceof Float64Array) || indices.length !== weights.length ||
+              !weights.every(weight => Number.isFinite(weight) && weight >= 0)))) {
+          throw new Error(`Invalid FBX cluster ${clusterId} indices or weights.`);
+        }
+        for (const geometryId of geometryIds) {
+          const vertices = read(geometries.get(geometryId), "Vertices");
+          if (!vertices || indices?.some(index => index < 0 || index >= vertices.length / 3)) {
+            throw new Error(`FBX cluster ${clusterId} has invalid geometry control-point indices.`);
+          }
+        }
+        addBone(links[0]);
+        clusters.push({
+          id: clusterId,
+          name: cluster.properties[1].value,
+          boneId: links[0],
+          indices: indices ?? new Int32Array(),
+          weights: weights ?? new Float64Array(),
+          transform: matrix(cluster, "Transform"),
+          transformLink: matrix(cluster, "TransformLink"),
+          transformAssociateModel: matrix(cluster, "TransformAssociateModel", false),
+          mode: read(cluster, "Mode") ?? null
+        });
+      }
+      skins.push({ id, name: skin.properties[1].value, geometryIds, clusters });
+    }
+    const bones = Array.from(boneIds, id => {
+      const model = models.get(id);
+      const parentIds = (parents.get(id) || []).filter(parent => models.has(parent));
+      if (parentIds.length > 1) throw new Error(`FBX bone ${id} has multiple parents.`);
+      return {
+        id, name: model.properties[1].value, type: model.properties[2].value,
+        parentId: parentIds[0] ?? null,
+        properties70: model.nodes.Properties70 ? unfold("Properties70", model) : []
+      };
+    });
+    const bindPoses = (objects.Pose || []).filter(pose => pose.properties[2].value === "BindPose")
+      .map(pose => ({
+        id: pose.properties[0].value,
+        name: pose.properties[1].value,
+        nodes: (pose.nodes.PoseNode || []).map(node => {
+          const modelId = read(node, "Node");
+          if (!models.has(modelId)) throw new Error(`FBX bind pose references missing model ${modelId}.`);
+          return { modelId, matrix: matrix(node, "Matrix") };
+        })
+      }));
+    return { bones, skins, bindPoses };
+  }
+  // Each geometry includes its connected models and their unfolded Properties70.
+  getGeometry() {
     let out = []
+    const objects = this.getObjects().nodes;
+    const models = new Map((objects.Model || []).map(model =>
+      [model.properties[0].value, model]
+    ));
+    const materials = new Map((objects.Material || []).map(material =>
+      [material.properties[0].value, material]
+    ));
+    const modelMaterials = new Map();
+    for (const connection of this.nodes.Connections?.nodes.C || []) {
+      const [kind, source, destination] = connection.properties.map(property => property.value);
+      if (kind !== "OO" || !materials.has(source) || !models.has(destination)) continue;
+      if (!modelMaterials.has(destination)) modelMaterials.set(destination, []);
+      const material = materials.get(source);
+      modelMaterials.get(destination).push({
+        id: source,
+        name: material.properties[1].value,
+        properties70: material.nodes.Properties70 ? unfold("Properties70", material) : null
+      });
+    }
+    const geometryIds = new Set((objects.Geometry || []).map(geometry => geometry.properties[0].value));
+    const { skins } = this.getDeformations();
+    const geometryModels = new Map();
+    for (const connection of this.nodes.Connections?.nodes.C || []) {
+      const [kind, source, destination] = connection.properties.map(property => property.value);
+      if (kind !== "OO" || !geometryIds.has(source) || !models.has(destination)) {
+        continue;
+      }
+      if (!geometryModels.has(source)) {
+        geometryModels.set(source, []);
+      }
+      const model = models.get(destination);
+      geometryModels.get(source).push({
+        id: destination,
+        name: model.properties[1].value,
+        type: model.properties[2].value,
+        properties70: model.nodes.Properties70 ? unfold("Properties70", model) : null,
+        materials: modelMaterials.get(destination) || []
+      });
+    }
     for (let node in this.getObjects().nodes) {
       switch (node) {
         case "Geometry":
-          out.push(geometryData(this.getObjects().nodes[node]));
+          const groups = geometryData(this.getObjects().nodes[node], geometryModels);
+          for (let i = 0; i < groups.length; i++) {
+            const id = objects.Geometry[i].properties[0].value;
+            groups[i].skins = skins.filter(skin => skin.geometryIds.includes(id));
+          }
+          out.push(groups);
           break;
         default:
           // console.warn(`Unhandled node type: ${node}`);
@@ -266,8 +419,9 @@ class FBX_unfoldNode extends FBX_unfoldAction {
    * @param {boolean} exactCount whether to enforce exact count of nodes for each name
    * @param {number} count expected count of nodes for each name
    * @param {string[]} singles override for names of single nodes
+   * @param {boolean} allowEmpty whether an empty node list is valid
    */
-  constructor(nodeNames, only = true, exactCount = true, count = 1, singles = []) {
+  constructor(nodeNames, only = true, exactCount = true, count = 1, singles = [], allowEmpty = false) {
     super();
     if (!Array.isArray(nodeNames)) {
       nodeNames = [nodeNames];
@@ -277,9 +431,13 @@ class FBX_unfoldNode extends FBX_unfoldAction {
     this.exactCount = exactCount;
     this.count = count;
     this.singles = singles;
+    this.allowEmpty = allowEmpty;
   }
   apply(name, target, actions) {
     let keys = Object.keys(target.nodes);
+    if (this.allowEmpty && keys.length == 0) {
+      return [];
+    }
     if (this.only && keys.length != this.nodeNames.length){
       console.warn(`[${name}] Expected exactly ${this.nodeNames.length} nodes, found:`, keys.length);
       return null;
@@ -360,7 +518,7 @@ class FBX_unfoldProperty extends FBX_unfoldAction{
     }
     for (let i = 0; i < out.length; i++) {
       out[i] = actions[0].apply(name, out[i], actions.slice(1));
-      if (!out[i]) {
+      if (out[i] === null || out[i] === undefined) {
         console.warn(`[${name}] Failed to unfold property at index ${i}:`, out[i]);
         return null;
       }
@@ -445,10 +603,56 @@ class FBX_unfoldSplit extends FBX_unfoldAction{
   }
 }
 
-broken = ["LayerElementUV", "Properties70","LayerElementNormal","LayerElementMaterial"]
+class FBX_unfoldColorLayer extends FBX_unfoldAction {
+  apply(name, target, actions) {
+    const read = (key, required = true) => {
+      const nodes = target.nodes[key];
+      if (!nodes && !required) return undefined;
+      if (!nodes || nodes.length !== 1 || nodes[0].properties.length !== 1) {
+        throw new Error(`[${name}] Invalid or missing ${key} in color layer.`);
+      }
+      return nodes[0].properties[0].value;
+    };
+    const result = {
+      index: target.properties[0]?.value,
+      name: read("Name", false),
+      mapping: read("MappingInformationType"),
+      reference: read("ReferenceInformationType"),
+      colors: read("Colors"),
+      colorIndex: read("ColorIndex", false)
+    };
+    return actions[0].apply(name, result, actions.slice(1));
+  }
+}
+
+class FBX_unfoldMaterialLayer extends FBX_unfoldAction {
+  apply(name, target, actions) {
+    const read = key => {
+      const nodes = target.nodes[key];
+      if (!nodes || nodes.length !== 1 || nodes[0].properties.length !== 1) {
+        throw new Error(`[${name}] Invalid or missing ${key} in material layer.`);
+      }
+      return nodes[0].properties[0].value;
+    };
+    const result = {
+      mapping: read("MappingInformationType"),
+      reference: read("ReferenceInformationType"),
+      materials: read("Materials")
+    };
+    return actions[0].apply(name, result, actions.slice(1));
+  }
+}
+
+
+
+// types that are not currently parsed:
+const broken = ["Layer","LayerElementUV","LayerElementNormal"]
 function unfold(key, data, name = undefined) {
   let def = (name) => [new FBX_unfoldNode(name, false), new FBX_unfoldProperty()];
   const unfoldMethods = {
+    "Properties70": [new FBX_unfoldNode("Properties70", false), new FBX_unfoldNode("P", true, false, 1, [], true), new FBX_unfoldProperty(false)],
+    "LayerElementColor": [new FBX_unfoldNode("LayerElementColor", false, false), new FBX_unfoldColorLayer()],
+    "LayerElementMaterial": [new FBX_unfoldNode("LayerElementMaterial", false, false), new FBX_unfoldMaterialLayer()],
     "Layer": [new FBX_unfoldNode("Layer", false), new FBX_unfoldNode(["LayerElement","Version"], true, false, 1, ["Version"]), new FBX_unfoldSplit([["Version","LayerVersion"],["LayerElement", "LayerElement"]])],
     "LayerElement": [new FBX_unfoldNode(["Type","TypedIndex"], false), new FBX_unfoldSplit([["Type","LayerElementType"],["TypedIndex", "LayerElementTypedIndex"]])],
     "LayerVersion": [new FBX_unfoldProperty()],
@@ -471,11 +675,11 @@ function unfold(key, data, name = undefined) {
   return handler.apply(name, data, unfolder)
 }
 
-
 /**
- * @param {FBX_node} objectNode 
+ * @param {FBX_node[]} geometryNodes
+ * @param {Map} geometryModels
  */
-function geometryData(geometryNodes) {
+function geometryData(geometryNodes, geometryModels) {
   let groups = []
   let missing = []
   for (let geometryNode of geometryNodes) {
@@ -489,12 +693,12 @@ function geometryData(geometryNodes) {
         missing.push([key, geometryNode])
       }
     }
+    group.models = geometryModels.get(geometryNode.properties[0].value) || [];
     groups.push(group)
   }
   if (missing.length > 0) {
     console.warn("Missing geometry node keys:", missing);
   }
-  console.log("Groups:", groups)
   return groups;
 }
 

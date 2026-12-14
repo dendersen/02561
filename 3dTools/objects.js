@@ -509,7 +509,188 @@ class Background extends Quad {
   }
 }
 
-class FBX_3D extends DrawAble3D {
+function triangulate(faces) {
+  const triangulated = [];
+  for (let i = 0; i < faces.length; i++) {
+    const face = faces[i];
+    if (face.length === 3) {
+      triangulated.push(face);
+    } else if (face.length === 4) {
+      triangulated.push([face[0], face[1], face[2]]);
+      triangulated.push([face[2], face[3], face[0]]);
+    } else {
+      throw new Error("Only triangles and quads are supported.");
+    }
+  }
+  return triangulated;
+}
+
+class FBX_3D_mesh{
+  constructor(vertexGroup, model, unitScale = 1) {
+    this.vertexes = vertexGroup["vertices"];
+    this.polygons = vertexGroup["polygonvertexindex"];
+    const colorLayers = vertexGroup["layerelementcolor"] || [];
+    if (colorLayers.length > 1) {
+      console.warn("FBX geometry has multiple color layers; using the first.", colorLayers);
+    }
+    const colorLayer = colorLayers[0];
+    const materialLayers = vertexGroup["layerelementmaterial"] || [];
+    if (materialLayers.length > 1) {
+      console.warn("FBX geometry has multiple material layers; using the first.", materialLayers);
+    }
+    const materialLayer = materialLayers[0];
+    const materials = model.materials || [];
+    const useMaterial = !!materialLayer || materials.length > 0;
+    if (useMaterial && !materialLayer && materials.length !== 1) {
+      throw new Error(`FBX model ${model.name} has multiple materials but no material mapping.`);
+    }
+    if (!useMaterial && !colorLayer) {
+      console.warn(`FBX model ${model.name} has no material or vertex colors; using neutral gray.`);
+    }
+    if (colorLayer && colorLayer.colors.length % 4 !== 0) {
+      throw new Error("FBX colors must be grouped in RGBA values.");
+    }
+    this.properties = vertexGroup["properties70"];
+    this.modelProps = model.properties70;
+    const transformValue = (name, defaultValue) => {
+      const property = this.modelProps?.find(entry => entry[0] === name);
+      if (!property) return defaultValue;
+      const value = property.slice(4);
+      if (value.length !== 3 || !value.every(Number.isFinite)) {
+        throw new Error(`Invalid FBX ${name} for model ${model.name}`);
+      }
+      return value;
+    };
+    this.modelScale = transformValue("Lcl Scaling", vec3(1, 1, 1));
+    this.modelTranslation = transformValue("Lcl Translation", vec3(0, 0, 0));
+    this.modelRotation = transformValue("Lcl Rotation", vec3(0, 0, 0));
+    const [rx, ry, rz] = this.modelRotation;
+    const transform = mult(
+      translate(this.modelTranslation),
+      mult(rotate(rz, vec3(0, 0, 1)),
+        mult(rotate(ry, vec3(0, 1, 0)),
+          mult(rotate(rx, vec3(1, 0, 0)), scalem(this.modelScale))))
+    );
+
+    const vertex = []
+    if (this.vertexes.length % 3 !== 0) {
+      throw new Error("FBX vertex coordinates must be grouped in triples.");
+    }
+    for (let i = 0; i < this.vertexes.length; i += 3) {
+      const point = mult(transform, vec4(this.vertexes[i], this.vertexes[i + 1], this.vertexes[i + 2], 1));
+      vertex.push(vec4(point[0] * unitScale, point[1] * unitScale, point[2] * unitScale, 1));
+    }
+    const faces = [];
+    const coloredVertices = [];
+    const colors = [];
+    const materialColors = [];
+    let polygonIndex = 0;
+    for (let i = 0; i < this.polygons.length;) {
+      const polygon = [];
+      let materialColor;
+      if (useMaterial) {
+        let materialIndex = 0;
+        if (materialLayer) {
+          if (!["IndexToDirect", "Index", "Direct"].includes(materialLayer.reference)) {
+            throw new Error(`Unsupported FBX material reference: ${materialLayer.reference}`);
+          }
+          let mappedIndex;
+          switch (materialLayer.mapping) {
+            case "AllSame": mappedIndex = 0; break;
+            case "ByPolygon": mappedIndex = polygonIndex; break;
+            default: throw new Error(`Unsupported FBX material mapping: ${materialLayer.mapping}`);
+          }
+          materialIndex = materialLayer.materials[mappedIndex];
+        }
+        if (!Number.isInteger(materialIndex) || materialIndex < 0 || materialIndex >= materials.length) {
+          throw new Error(`Invalid FBX material index ${materialIndex} for model ${model.name}.`);
+        }
+        if (!materialColors[materialIndex]) {
+          const material = materials[materialIndex];
+          const diffuse = material.properties70?.find(entry => entry[0] === "DiffuseColor");
+          const factor = material.properties70?.find(entry => entry[0] === "DiffuseFactor");
+          if (!diffuse) {
+            console.warn(`FBX material ${material.name} has no diffuse color; using neutral gray.`);
+          }
+          const rgb = diffuse ? diffuse.slice(4) : [0.8, 0.8, 0.8];
+          const intensity = factor ? factor[4] : 1;
+          if (rgb.length !== 3 || !rgb.every(Number.isFinite) || !Number.isFinite(intensity)) {
+            throw new Error(`Invalid diffuse color for FBX material ${material.name}.`);
+          }
+          materialColors[materialIndex] = vec4(...rgb.map(channel => channel * intensity), 1);
+        }
+        materialColor = materialColors[materialIndex];
+      }
+      let incomplete = true
+      while (incomplete){
+        if (i >= this.polygons.length) {
+          throw new Error("FBX polygon is missing its final vertex marker.");
+        }
+        const cornerIndex = i;
+        let index = this.polygons[i++];
+        if (index < 0) {
+          index = ~index;
+          incomplete = false;
+        }
+        if (index >= vertex.length) {
+          throw new Error(`FBX polygon vertex index ${index} is out of range.`);
+        }
+        if (materialColor) {
+          polygon.push(coloredVertices.length);
+          coloredVertices.push(vertex[index]);
+          colors.push(materialColor);
+        } else if (colorLayer) {
+          let mappedIndex;
+          switch (colorLayer.mapping) {
+            case "ByPolygonVertex": mappedIndex = cornerIndex; break;
+            case "ByVertice":
+            case "ByVertex":
+            case "ByControlPoint": mappedIndex = index; break;
+            case "ByPolygon": mappedIndex = polygonIndex; break;
+            case "AllSame": mappedIndex = 0; break;
+            default: throw new Error(`Unsupported FBX color mapping: ${colorLayer.mapping}`);
+          }
+          let colorIndex;
+          switch (colorLayer.reference) {
+            case "Direct": colorIndex = mappedIndex; break;
+            case "Index":
+            case "IndexToDirect": colorIndex = colorLayer.colorIndex?.[mappedIndex]; break;
+            default: throw new Error(`Unsupported FBX color reference: ${colorLayer.reference}`);
+          }
+          if (!Number.isInteger(colorIndex) || colorIndex < 0 || colorIndex * 4 + 3 >= colorLayer.colors.length) {
+            throw new Error(`Invalid FBX color index ${colorIndex}.`);
+          }
+          const color = Array.from(colorLayer.colors.slice(colorIndex * 4, colorIndex * 4 + 4));
+          if (!color.every(Number.isFinite)) throw new Error(`Invalid FBX color at index ${colorIndex}.`);
+          polygon.push(coloredVertices.length);
+          coloredVertices.push(vertex[index]);
+          colors.push(color);
+        } else {
+          polygon.push(index);
+        }
+      }
+      faces.push(...triangulate([polygon]));
+      polygonIndex++;
+    }
+    this.vertex = useMaterial || colorLayer ? coloredVertices : vertex;
+    this.colors = useMaterial || colorLayer ? colors : vertex.map(() => vec4(0.8, 0.8, 0.8, 1));
+    this.faces = faces;
+  }
+  getMesh(faceOffset = 0) {
+    let faces = []
+    for (let i = 0; i < this.faces.length; i++) {
+      faces.push(vec3(this.faces[i][0] + faceOffset, this.faces[i][1] + faceOffset, this.faces[i][2] + faceOffset));
+    }
+    return {
+      vertex: this.vertex,
+      faces: faces,
+      colors: this.colors
+    };
+  }
+  
+}
+
+class FBX_3D extends any3D {
   /**
    * @param {GPUDevice} device 
    * @param {GPURenderPipeline} pipeline 
@@ -525,10 +706,41 @@ class FBX_3D extends DrawAble3D {
     let geometry = objectsNode.nodes["Geometry"];
     let poses = objectsNode.nodes["Pose"];
     let attributes = objectsNode.nodes["NodeAttribute"];
-    var vertexGroups = fbx.getVertexes();
-    super(device, pipeline, [], [], []);
+    console.log(objectsNode.nodes)
+    var vertexGroups = fbx.getGeometry()[0];
+    const settings = fbx.nodes.GlobalSettings;
+    const unitProperty = settings?.nodes.Properties70
+      ? unfold("Properties70", settings).find(entry => entry[0] === "UnitScaleFactor")
+      : undefined;
+    const unitScale = unitProperty ? unitProperty[4] / 100 : 0.01;
+    if (!Number.isFinite(unitScale) || unitScale <= 0) {
+      throw new Error("Invalid FBX UnitScaleFactor.");
+    }
+    let meshes = [];
+    for (let i = 0; i < vertexGroups.length; i++) {
+      if (vertexGroups[i].polygonvertexindex.length === 0) continue;
+      if (vertexGroups[i].models.length === 0) {
+        console.warn("FBX geometry has polygons but no connected model:", vertexGroups[i]);
+      }
+      for (const model of vertexGroups[i].models) {
+        const visibility = model.properties70?.find(entry => entry[0] === "Visibility");
+        if (visibility && visibility[4] === 0) continue;
+        meshes.push(new FBX_3D_mesh(vertexGroups[i], model, unitScale));
+      }
+    }
+    const vertex = [];
+    const faces = [];
+    const colors = [];
+    for (let i = 0; i < meshes.length; i++) {
+      let mesh = meshes[i].getMesh(vertex.length);
+      let mV = mesh.vertex;
+      let mF = mesh.faces;
+      vertex.push(...mV);
+      faces.push(...mF);
+      colors.push(...mesh.colors);
+    }
+    super(device, pipeline, vertex, colors, faces);
   }
-  draw(positions, colors, texcoords){}
 }
 
 console.log("Objects.js loaded");

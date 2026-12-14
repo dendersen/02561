@@ -106,8 +106,8 @@ function quarternionFunc(event, canvas, speed){
     state.incremental.setIdentity();
     return state.orientation.apply(vec3(0, 0, dist));
   }
+  state.incremental.setIdentity();
   if (event.held || event.released) {
-    state.incremental.setIdentity();
     const current = projectTrackball(event.position, canvas);
     if (state.previous !== null && !event.clicked) {
       const rotation = new Quaternion().make_rot_vec2vec(current, state.previous);
@@ -192,12 +192,12 @@ async function setupCamera(){
     event => dollyFunc(event, canvas, speed),
     false, {orientation, previous: null, ignore, distance: 3}
   );
-  orbitRotation = new MouseEvent(canvas.id, 
+  const orbitRotation = new MouseEvent(canvas.id,
     event => quarternionFunc(event, canvas, speed),
     false, {orientation, incremental: new Quaternion(), previous: null, ignore, distance: dolly}
   );
 
-  const cameraEye = new timeDependentSource(() => orientation.apply(vec3(0, 0, dolly.Get())));
+  const cameraEye = orbitRotation;
   const cameraDirection = new vecSources([orientation],
     res => res[0].apply(vec3(0, 0, -1))
   );
@@ -261,4 +261,4 @@ async function createObjects(device, context, pipeline, camera) {
   return [new FBX_3D(device, pipeline, fbx)];
 }
 
-window.onload = function() { createObjects(); }
+window.onload = function() { main(); }
