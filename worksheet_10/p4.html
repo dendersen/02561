@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>My Page</title>
+    <script type="text/javascript" src="../MV.js"></script>
+    <script type="text/javascript" src="../3dTools/settings.js"></script>
+    <script type="text/javascript" src="../3dTools/objects.js"></script>
+    <script type="text/javascript" src="../OBJParser.js"></script>
+    <script type="text/javascript" src="quaternion.js"></script>
+    <script type="text/javascript" src="p4.js"></script>
+  </head>
+  <body>
+    <canvas id="canvas" width="512" height="512">
+      Please use a browser that supports HTML5 canvas.
+    </canvas>
+    <p>Use the control scheme dropdown to switch between rotate, move, and dolly.
+      Drag with the left mouse button to move. Release while moving to spin;
+      release without moving to stop. Scroll to change the field of view.</p>
+    <br>
+    <div id="settings"></div>
+    <br>
+    frame rate: <output id="frameRate">0</output><br>
+    face count: <output id="faces">0</output>
+    <br><br>
+		<a href="index.html">Back to Worksheet</a>
+  </body>
+</html>

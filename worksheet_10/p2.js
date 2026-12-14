@@ -177,7 +177,6 @@ async function setupCamera(){
       if (p < 1)
         p = 1;
       if (event.memory.fov != p) {
-        console.log(event.memory.fov + " -> " + p);
       }
       event.memory.fov = p;
       return p;
