@@ -243,22 +243,22 @@ async function setupCamera(){
 async function main() {
   const { device, context, pipeline } = await setup();
   const camera = await setupCamera();
-  const objects = await createObjects(device, context, pipeline, camera);
+  const fbx = await loadFBX("model.fbx");
+  const objects = [];
+  objects.push(new FBX_3D(device, pipeline, fbx));
   StartRender(device, context, pipeline, objects, camera);
+  models = fbx.getModels();
 }
 
 /**
- * 
  * @param {GPUDevice} device 
  * @param {GPUCanvasContext} context 
  * @param {GPURenderPipeline} pipeline 
  * @param {Camera} camera 
  * @returns {Array<DrawAble3D>}
  */
-async function createObjects(device, context, pipeline, camera) {
-  const objects = [];
-  const fbx = await loadFBX("model.fbx");
-  return [new FBX_3D(device, pipeline, fbx)];
+async function createObjects(device, context, pipeline, camera, ) {
+  return ;
 }
 
 window.onload = function() { main(); }

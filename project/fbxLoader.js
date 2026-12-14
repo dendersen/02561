@@ -185,6 +185,7 @@ class FBX_node {
 }
 
 class FBX{
+  #models;
   /**
    * @param {Uint8Array} bytes 
    */
@@ -394,6 +395,64 @@ class FBX{
       }
     }
     return out
+  }
+  /**
+   * Return shared, editable models. No parser nodes are retained in this object graph.
+   * Transforms use FBX units/degrees; renderer controls do not yet apply bone skinning.
+   * Example: fbx.getModels().find(model => model.name === "GEO-Body")
+   *   .transform.setTranslation(0, 10, 0);
+   */
+  getModels(){
+    if (this.#models) return this.#models;
+    const objectsNode = this.getObjects();
+    if (!objectsNode) throw new Error("FBX file does not contain an 'Objects' node.");
+    const objects = objectsNode.nodes;
+    const settings = this.nodes.GlobalSettings;
+    const globalProperties = new FBX_properties(settings?.nodes.Properties70
+      ? unfold("Properties70", settings) : []);
+    const unitScale = globalProperties.get("UnitScaleFactor", 1) / 100;
+    if (!Number.isFinite(unitScale) || unitScale <= 0) throw new Error("Invalid FBX UnitScaleFactor.");
+    const models = new Map((objects.Model || []).map(node => {
+      const [id, name, type] = node.properties.map(property => property.value);
+      return [id, new FBX_model(id, name, type, node.nodes.Properties70
+        ? unfold("Properties70", node) : [], unitScale)];
+    }));
+    for (const connection of this.nodes.Connections?.nodes.C || []) {
+      const [kind, source, destination] = connection.properties.map(property => property.value);
+      if (kind === "OO" && models.has(source) && models.has(destination)) {
+        const model = models.get(source);
+        if (model.parent) throw new Error(`FBX model ${source} has multiple parents.`);
+        model.setParent(models.get(destination));
+      }
+    }
+    const materials = new Map();
+    const geometries = this.getGeometry()[0] || [];
+    for (let i = 0; i < geometries.length; i++) {
+      const group = geometries[i];
+      const node = objects.Geometry[i];
+      const geometry = new FBX_geometry(node.properties[0].value, node.properties[1].value, group);
+      for (const entry of group.models) {
+        const model = models.get(entry.id);
+        model.geometries.push(geometry);
+        // Material slots belong to a model instance, not to the shared geometry.
+        if (model.materials.length === 0) {
+          for (const entryMaterial of entry.materials) {
+            if (!materials.has(entryMaterial.id)) {
+              materials.set(entryMaterial.id, new FBX_material(entryMaterial));
+            }
+            model.materials.push(materials.get(entryMaterial.id));
+          }
+        }
+      }
+      geometry.skins = group.skins.map(skin => new FBX_skin(skin, models));
+    }
+    const { bindPoses } = this.getDeformations();
+    for (const pose of bindPoses) {
+      const bindPose = new FBX_bindPose(pose);
+      for (const entry of pose.nodes) models.get(entry.modelId).bindPoses.push(bindPose);
+    }
+    this.#models = Array.from(models.values());
+    return this.#models;
   }
 }
 
@@ -643,7 +702,219 @@ class FBX_unfoldMaterialLayer extends FBX_unfoldAction {
   }
 }
 
+class FBX_properties {
+  #entries = new Map();
+  revision = 0;
+  constructor(entries = []) {
+    for (const [name, type, label, flags, ...values] of entries) {
+      this.#entries.set(name, { type, label, flags, values: values.slice() });
+    }
+  }
+  get names() { return Array.from(this.#entries.keys()); }
+  describe(name) {
+    const entry = this.#entries.get(name);
+    return entry ? { name, type: entry.type, label: entry.label, flags: entry.flags, value: this.get(name) } : null;
+  }
+  get(name, defaultValue = undefined) {
+    const entry = this.#entries.get(name);
+    if (!entry) return Array.isArray(defaultValue) ? defaultValue.slice() : defaultValue;
+    return entry.values.length === 1 ? entry.values[0] : entry.values.slice();
+  }
+  set(name, value) {
+    const values = Array.isArray(value) ? value.slice() : [value];
+    if (values.some(value => typeof value === "number" && !Number.isFinite(value))) {
+      throw new Error(`Invalid FBX property ${name}.`);
+    }
+    const entry = this.#entries.get(name);
+    this.#entries.set(name, { type: "", label: "", flags: "", ...entry, values });
+    this.revision++;
+    return this;
+  }
+}
 
+class FBX_transform {
+  constructor(properties) {
+    this.properties = properties;
+  }
+  get translation() { return this.properties.get("Lcl Translation", [0, 0, 0]); }
+  get rotation() { return this.properties.get("Lcl Rotation", [0, 0, 0]); }
+  get scale() { return this.properties.get("Lcl Scaling", [1, 1, 1]); }
+  setTranslation(x, y, z) { return this.#set("Lcl Translation", x, y, z); }
+  setRotation(x, y, z) { return this.#set("Lcl Rotation", x, y, z); }
+  setScale(x, y, z) { return this.#set("Lcl Scaling", x, y, z); }
+  #set(name, x, y, z) {
+    const value = Array.isArray(x) ? x : [x, y, z];
+    if (value.length !== 3 || !value.every(Number.isFinite)) {
+      throw new Error(`${name} requires three finite numbers.`);
+    }
+    this.properties.set(name, value);
+    return this;
+  }
+  getMatrix() {
+    const vector = (name, fallback) => {
+      const value = this.properties.get(name, fallback);
+      if (!Array.isArray(value) || value.length !== 3 || !value.every(Number.isFinite)) {
+        throw new Error(`Invalid FBX transform ${name}.`);
+      }
+      return value;
+    };
+    const rotation = (values, order = "XYZ") => {
+      let matrix = mat4();
+      const axes = { X: [1, 0, 0], Y: [0, 1, 0], Z: [0, 0, 1] };
+      for (const axis of order) matrix = mult(rotate(values["XYZ".indexOf(axis)], axes[axis]), matrix);
+      return matrix;
+    };
+    const order = ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX"][this.properties.get("RotationOrder", 0)];
+    if (!order) throw new Error("Unsupported FBX rotation order.");
+    const rp = vector("RotationPivot", [0, 0, 0]);
+    const sp = vector("ScalingPivot", [0, 0, 0]);
+    // FBX pivots and pre/post rotations are not part of the Lcl Rotation vector.
+    const parts = [
+      translate(vector("Lcl Translation", [0, 0, 0])),
+      translate(vector("RotationOffset", [0, 0, 0])), translate(rp),
+      rotation(vector("PreRotation", [0, 0, 0])),
+      rotation(vector("Lcl Rotation", [0, 0, 0]), order),
+      inverse(rotation(vector("PostRotation", [0, 0, 0]))),
+      translate(rp.map(value => -value)),
+      translate(vector("ScalingOffset", [0, 0, 0])), translate(sp),
+      scalem(vector("Lcl Scaling", [1, 1, 1])),
+      translate(sp.map(value => -value))
+    ];
+    return parts.reduce((matrix, part) => mult(matrix, part), mat4());
+  }
+}
+
+class FBX_material {
+  constructor(data) {
+    this.id = data.id;
+    this.name = data.name.split("\0")[0];
+    this.properties = new FBX_properties(data.properties70 || []);
+  }
+  getDiffuseColor() {
+    const rgb = this.properties.get("DiffuseColor", [0.8, 0.8, 0.8]);
+    const factor = this.properties.get("DiffuseFactor", 1);
+    if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every(Number.isFinite) || !Number.isFinite(factor)) {
+      throw new Error(`Invalid diffuse color for FBX material ${this.name}.`);
+    }
+    return [...rgb.map(value => value * factor), 1];
+  }
+  setDiffuseColor(r, g, b) {
+    if (![r, g, b].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) {
+      throw new Error("Diffuse color requires three values between zero and one.");
+    }
+    this.properties.set("DiffuseColor", [r, g, b]);
+    return this;
+  }
+}
+
+class FBX_geometry {
+  constructor(id, name, data) {
+    this.id = id;
+    this.name = name.split("\0")[0];
+    this.vertices = data.vertices || new Float64Array();
+    this.polygonIndices = data.polygonvertexindex || new Int32Array();
+    this.colorLayers = data.layerelementcolor || [];
+    this.materialLayers = data.layerelementmaterial || [];
+    this.properties = new FBX_properties(data.properties70 || []);
+    this.skins = [];
+  }
+}
+
+class FBX_skin {
+  constructor(data, models) {
+    this.id = data.id;
+    this.name = data.name.split("\0")[0];
+    this.clusters = data.clusters.map(cluster => ({
+      id: cluster.id,
+      name: cluster.name.split("\0")[0],
+      bone: models.get(cluster.boneId),
+      indices: cluster.indices, weights: cluster.weights,
+      transform: cluster.transform, transformLink: cluster.transformLink,
+      transformAssociateModel: cluster.transformAssociateModel, mode: cluster.mode
+    }));
+  }
+  getInfluences(controlPointIndex) {
+    if (!Number.isInteger(controlPointIndex) || controlPointIndex < 0) {
+      throw new Error("Control-point index must be a non-negative integer.");
+    }
+    const influences = [];
+    for (const cluster of this.clusters) {
+      for (let i = 0; i < cluster.indices.length; i++) {
+        if (cluster.indices[i] === controlPointIndex) {
+          influences.push({ bone: cluster.bone, weight: cluster.weights[i] });
+        }
+      }
+    }
+    return influences;
+  }
+}
+
+class FBX_bindPose {
+  constructor(data) {
+    this.id = data.id;
+    this.name = data.name.split("\0")[0];
+    this.matrices = new Map(data.nodes.map(entry => [entry.modelId, entry.matrix]));
+  }
+  getMatrix(model) { return this.matrices.get(model.id) ?? null; }
+}
+
+class FBX_model {
+  #parent = null;
+  #children = [];
+  constructor(id, name, type, properties = [], unitScale = 0.01) {
+    this.id = id;
+    this.name = name.split("\0")[0];
+    this.type = type;
+    this.unitScale = unitScale;
+    this.properties = new FBX_properties(properties);
+    this.transform = new FBX_transform(this.properties);
+    this.geometries = [];
+    this.materials = [];
+    this.bindPoses = [];
+    this.isBone = type === "LimbNode";
+  }
+  get parent() { return this.#parent; }
+  get children() { return this.#children.slice(); }
+  get skins() { return Array.from(new Set(this.geometries.flatMap(geometry => geometry.skins))); }
+  get visible() { return this.properties.get("Visibility", 1) > 0; }
+  setVisible(visible) {
+    if (typeof visible !== "boolean") throw new Error("Visibility must be a boolean.");
+    this.properties.set("Visibility", visible ? 1 : 0);
+    return this;
+  }
+  isVisible() { return this.visible && (!this.parent || this.parent.isVisible()); }
+  setParent(parent) {
+    if (parent !== null && !(parent instanceof FBX_model)) throw new Error("Parent must be an FBX_model or null.");
+    for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
+      if (ancestor === this) throw new Error("FBX model hierarchy cannot contain cycles.");
+    }
+    if (this.#parent) this.#parent.#children.splice(this.#parent.#children.indexOf(this), 1);
+    this.#parent = parent;
+    if (parent) parent.#children.push(this);
+    return this;
+  }
+  find(nameOrId) {
+    if (this.id === nameOrId || this.name === nameOrId) return this;
+    for (const child of this.#children) {
+      const result = child.find(nameOrId);
+      if (result) return result;
+    }
+    return null;
+  }
+  // RSrs inheritance is supported; RrSs is equivalent only for uniform parent scale.
+  getWorldMatrix() {
+    const local = this.transform.getMatrix();
+    if (!this.parent) return local;
+    const parentMatrix = this.parent.getWorldMatrix();
+    const inherit = this.properties.get("InheritType", 0);
+    const scale = [0, 1, 2].map(column => Math.hypot(...parentMatrix.slice(0, 3).map(row => row[column])));
+    const uniform = Math.abs(scale[0] - scale[1]) < 1e-8 && Math.abs(scale[1] - scale[2]) < 1e-8;
+    if (inherit !== 1 && !(inherit === 0 && uniform)) {
+      throw new Error(`Unsupported FBX transform inheritance ${inherit} for ${this.name}.`);
+    }
+    return mult(parentMatrix, local);
+  }
+}
 
 // types that are not currently parsed:
 const broken = ["Layer","LayerElementUV","LayerElementNormal"]

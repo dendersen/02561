@@ -114,6 +114,59 @@ function runFBXMaterialColorTests() {
   return { passed: true };
 }
 
+function runFBXModelRenderTests() {
+  const fbx = createFBXModelFixture();
+  const models = fbx.getModels();
+  const root = models.find(model => model.name === "root");
+  const mesh = root.find("mesh");
+  const writes = [];
+  const device = {
+    createBuffer: descriptor => ({ size: descriptor.size, destroy() {} }),
+    createTexture: () => ({ createView: () => ({}) }),
+    createSampler: () => ({}), createBindGroup: () => ({}),
+    queue: { writeTexture() {}, writeBuffer: (...args) => writes.push(args) }
+  };
+  const pipeline = { getBindGroupLayout: () => ({}) };
+  const pass = {
+    setPipeline() {}, setBindGroup() {}, setVertexBuffer() {},
+    draw(count) { this.count = count; }
+  };
+  const previousTexture = DefaultTextureGroup;
+  DefaultTextureGroup = undefined;
+  try {
+    const drawable = new FBX_3D(device, pipeline, fbx);
+    if (drawable.models !== models) throw new Error("Renderer must use the shared model controls.");
+    drawable.drawTo(pass, pipeline);
+    const vertex = drawable.vertexes;
+    drawable.drawTo(pass, pipeline);
+    if (drawable.vertexes !== vertex || writes.length !== 3) {
+      throw new Error("Unchanged models must not rebuild or upload geometry.");
+    }
+    root.transform.setTranslation(20, 0, 0);
+    mesh.materials[0].setDiffuseColor(1, 0, 0);
+    drawable.drawTo(pass, pipeline);
+    if (Math.abs(drawable.vertexes[0][0] - 0.2) > 1e-8 ||
+        JSON.stringify(drawable.colors[0]) !== "[1,0,0,1]" ||
+        writes.length !== 6) {
+      throw new Error("Transform and material edits must reach vertex/color buffers.");
+    }
+    root.setVisible(false);
+    drawable.drawTo(pass, pipeline);
+    if (pass.count !== 0 || drawable.faces.length !== 0) {
+      throw new Error("Hidden model hierarchies must not be drawn.");
+    }
+    root.setVisible(true);
+    mesh.setParent(null);
+    drawable.drawTo(pass, pipeline);
+    if (pass.count !== 3 || Math.abs(drawable.vertexes[0][0]) > 1e-8) {
+      throw new Error("Visibility and reparenting edits must update rendering.");
+    }
+  } finally {
+    DefaultTextureGroup = previousTexture;
+  }
+  return { passed: true };
+}
+
 function runFBXRenderUniformTest() {
   const cameraMvp = new Float32Array(16).fill(2);
   const buffer = {};

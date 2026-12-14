@@ -175,6 +175,94 @@ function runFBXDeformationTests() {
   return { passed: true }
 }
 
+function createFBXModelFixture() {
+  const props = values => values.map(value => new FBX_propertyPrimitive("test", value))
+  const field = value => [{ properties: props([value]), nodes: {} }]
+  const node = (id, name, type, nodes = {}) => ({ properties: props([id, name, type]), nodes })
+  const properties = entries => ({ Properties70: [{ nodes: { P: entries.map(entry => ({
+    properties: props([entry[0], "", "", "", ...entry.slice(1)]), nodes: {}
+  })) } }] })
+  const bytes = new Uint8Array([
+    ...new TextEncoder().encode('Kaydara FBX Binary  \0'), 0x1a, 0, 0xe8, 0x1c, 0, 0
+  ])
+  const fbx = new FBX(bytes)
+  const identity = new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+  fbx.nodes = {
+    Objects: { nodes: {
+      Model: [
+        node(1n, "root\0\x01Model", "Null", properties([["Lcl Translation", 10, 0, 0], ["InheritType", 1]])),
+        node(2n, "mesh", "Mesh", properties([["Lcl Translation", 0, 20, 0], ["InheritType", 1]])),
+        node(3n, "bone", "LimbNode", properties([["InheritType", 1]]))
+      ],
+      Geometry: [node(4n, "triangle", "Mesh", {
+        Vertices: field(new Float64Array([0, 0, 0, 1, 0, 0, 0, 1, 0])),
+        PolygonVertexIndex: field(new Int32Array([0, 1, -3])),
+        LayerElementMaterial: [{ nodes: {
+          MappingInformationType: field("AllSame"), ReferenceInformationType: field("IndexToDirect"),
+          Materials: field(new Int32Array([0]))
+        } }]
+      })],
+      Material: [node(5n, "material", "", properties([["DiffuseColor", 0.2, 0.4, 0.6]]))],
+      Deformer: [node(6n, "skin", "Skin"), node(7n, "cluster", "Cluster", {
+        Indexes: field(new Int32Array([0])), Weights: field(new Float64Array([1])),
+        Transform: field(identity), TransformLink: field(identity)
+      })],
+      Pose: [node(8n, "bind", "BindPose", {
+        PoseNode: [{ properties: [], nodes: { Node: field(3n), Matrix: field(identity) } }]
+      })]
+    } },
+    Connections: { nodes: { C: [[2n, 1n], [3n, 1n], [4n, 2n], [5n, 2n], [6n, 4n], [7n, 6n], [3n, 7n]]
+      .map(pair => ({ properties: props(["OO", ...pair]) })) } }
+  }
+  return fbx
+}
+
+function runFBXModelTests() {
+  const fbx = createFBXModelFixture()
+  const models = fbx.getModels()
+  const root = models.find(model => model.name === "root")
+  const mesh = root.find("mesh")
+  const bone = root.find(3n)
+  if (!(root instanceof FBX_model) || mesh.parent !== root ||
+      root.children.length !== 2 || !bone.isBone ||
+      fbx.getModels() !== models || mesh.skins[0].clusters[0].bone !== bone ||
+      mesh.skins[0].getInfluences(0)[0].weight !== 1 ||
+      bone.bindPoses[0].getMatrix(bone).length !== 16) {
+    throw new Error("Model helpers must resolve hierarchy, shared instances, skins and bind poses")
+  }
+  const visited = new Set()
+  const inspect = value => {
+    if (!value || typeof value !== "object" || visited.has(value) || ArrayBuffer.isView(value)) return
+    visited.add(value)
+    if (value instanceof FBX_node || value instanceof FBX_property || Object.hasOwn(value, "nodes")) {
+      throw new Error("No parser nodes or properties may escape through model helpers")
+    }
+    if (value instanceof Map) for (const entry of value.values()) inspect(entry)
+    else for (const entry of Object.values(value)) inspect(entry)
+    if (value instanceof FBX_model) { inspect(value.parent); inspect(value.children) }
+  }
+  inspect(models)
+  const point = mult(mesh.getWorldMatrix(), vec4(0, 0, 0, 1))
+  if (point[0] !== 10 || point[1] !== 20) throw new Error("Model world transforms must include parents")
+  const translation = mesh.transform.translation
+  translation[0] = 100
+  if (mesh.transform.translation[0] !== 0) throw new Error("Transform reads must not expose mutable state")
+  mesh.transform.setTranslation(1, 2, 3).setRotation(0, 0, 90).setScale(2, 2, 2)
+  const moved = mult(mesh.getWorldMatrix(), vec4(1, 0, 0, 1))
+  if (Math.abs(moved[0] - 11) > 1e-8 || Math.abs(moved[1] - 4) > 1e-8) {
+    throw new Error("Model edits must apply scale, rotation and translation")
+  }
+  root.setVisible(false)
+  if (mesh.isVisible()) throw new Error("Visibility must inherit from parents")
+  let failed = false
+  try { root.setParent(mesh) } catch (error) { failed = error.message.includes("cycles") }
+  if (!failed) throw new Error("Cyclic model parenting must fail")
+  failed = false
+  try { mesh.transform.setScale(NaN, 1, 1) } catch (error) { failed = error.message.includes("finite") }
+  if (!failed) throw new Error("Invalid model transforms must fail")
+  return { passed: true }
+}
+
 // Load this script on project/index.html, then call runFBXLoaderTests().
 async function runFBXLoaderTests() {
   function assert(condition, message) {
