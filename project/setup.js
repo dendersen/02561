@@ -240,15 +240,81 @@ async function setupCamera(){
   return camera;
 }
 
+class BoneControll{
+  constructor(name){
+    this.name = name;
+    this.slider_tx = new Slider(0, 2, 0.5, 1, true, `${name} X`);
+    this.slider_ty = new Slider(0, 2, 0.5, 1, true, `${name} Y`);
+    this.slider_tz = new Slider(0, 2, 0.5, 1, true, `${name} Z`);
+    this.slider_rx = new Slider(0, 2, 0.5, 1, true, `${name} Rot X`);
+    this.slider_ry = new Slider(0, 2, 0.5, 1, true, `${name} Rot Y`);
+    this.slider_rz = new Slider(0, 2, 0.5, 1, true, `${name} Rot Z`);
+  }
+  /**
+   * 
+   * @param {FBXBoneTransform} bone 
+   */
+  setSliders(bone){
+    this.slider_tx.value = bone.translation.x;
+    this.slider_ty.value = bone.translation.y;
+    this.slider_tz.value = bone.translation.z;
+    this.slider_rx.value = bone.rotation.x;
+    this.slider_ry.value = bone.rotation.y;
+    this.slider_rz.value = bone.rotation.z;
+  }
+}
+
 async function main() {
   const { device, context, pipeline } = await setup();
   const camera = await setupCamera();
-  const fbx = await loadFBX("model.fbx");
+  const fbx = await loadFBX("Wolf.fbx");
   const objects = [];
   objects.push(new FBX_3D(device, pipeline, fbx));
   StartRender(device, context, pipeline, objects, camera);
-  models = fbx.getModels();
+  const deformers = fbx.getDeformations();
+  let poses = deformers.restPoses;
+  if (!poses || poses.length === 0) {
+    console.warn("No rest poses found in the FBX model.");
+    poses = deformers.bindPoses;
+  }
+  new DocItem(document.createElement("br"))
+  const poseNames = poses.map(pose => pose.name);
+  const poseMap = new Map()
+  for (const pose of poses) {
+    poseMap.set(pose.name, pose);
+  }
+  let drop = new DropDown(poseNames,poseNames[0],"select pose");
+  let scrolls = []
+  let bones = fbx.getBoneTransforms();
+  for (let i = 0; i < bones.length; i++) {
+    let bone = bones[i];
+    let boneController = new BoneControll(bone.name);
+    boneController.setSliders(bone);
+    scrolls.push(boneController);
+  }
 }
+
+/**
+ * 
+ * @param {BoneControll[]} controllers 
+ * @param {DropDown} dropDown 
+ * @param {FBX} fbx 
+ */
+function boneUpdate(controllers, dropDown, fbx) {
+  const bones = fbx.getBoneTransforms();
+  if (dropDown.hasUpdate()){
+    for (let i = 0; i < controllers.length; i++) {
+      const controller = controllers[i];
+      const bone = bones.find(b => b.name === controller.name);
+      if (bone) {
+        controller.setSliders(bone);
+      }
+    }
+  }else{
+    
+  }
+}
+
 
 /**
  * @param {GPUDevice} device 

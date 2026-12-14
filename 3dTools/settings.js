@@ -115,7 +115,15 @@ class Slider extends Source {
 }
 
 class DropDown extends Source {
-  constructor(options, init, name = undefined, description = undefined){
+  /**
+   * 
+   * @param {string[]} options options to display in the dropdown
+   * @param {string} init initial selected option
+   * @param {string} [name] label for the dropdown
+   * @param {string} [description] description for the dropdown
+   * @param {Map<string, any>} [optionMap] mapping of displayed option values to value from Get()
+   */
+  constructor(options, init, name = undefined, description = undefined, optionMap = new Map([["true", true], ["false", false]])){
     super();
     this.options = options;
     this.input = document.createElement("select");
@@ -145,10 +153,8 @@ class DropDown extends Source {
   }
   Generate() {
     let tempVal = this.input.value;
-    if (tempVal === "true") {
-      tempVal = true;
-    } else if (tempVal === "false") {
-      tempVal = false;
+    if (this.optionMap && this.optionMap.has(tempVal)) {
+      tempVal = this.optionMap.get(tempVal);
     }
     return tempVal;
   }

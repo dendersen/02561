@@ -169,7 +169,7 @@ function runFBXDeformationTests() {
   const empty = Object.create(FBX.prototype)
   empty.nodes = { Objects: { nodes: {} } }
   const unrigged = empty.getDeformations()
-  if (unrigged.bones.length || unrigged.skins.length || unrigged.bindPoses.length) {
+  if (unrigged.bones.length || unrigged.skins.length || unrigged.bindPoses.length || unrigged.restPoses.length) {
     throw new Error("Unrigged files must return empty deformation data")
   }
   return { passed: true }
@@ -217,6 +217,241 @@ function createFBXModelFixture() {
   return fbx
 }
 
+function runFBXRestPoseTests() {
+  const field = value => [{ properties: [new FBX_propertyPrimitive("test", value)], nodes: {} }]
+  const fbx = createFBXModelFixture()
+  const matrix = new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1])
+  const entry = (modelId, local) => ({
+    properties: [],
+    nodes: {
+      Node: field(modelId), Matrix: field(matrix),
+      ...(local === undefined ? {} : { Local: field(local) })
+    }
+  })
+  const localEntry = entry(3n, true)
+  const globalEntry = entry(2n, 0)
+  const pose = {
+    properties: [9n, "saved pose\0\x01Pose", "RestPose"].map(value => new FBX_propertyPrimitive("test", value)),
+    nodes: { PoseNode: [localEntry, globalEntry, entry(1n)] }
+  }
+  fbx.nodes.Objects.nodes.Pose.push(pose)
+  const data = fbx.getDeformations()
+  if (data.bindPoses.length !== 1 || data.restPoses.length !== 1 ||
+      data.restPoses[0].nodes[0].matrix !== matrix ||
+      !data.restPoses[0].nodes[0].isLocal ||
+      data.restPoses[0].nodes[1].isLocal || data.restPoses[0].nodes[2].isLocal) {
+    throw new Error("Rest poses must remain separate from bind poses and preserve matrix space")
+  }
+  const models = fbx.getModels()
+  const bone = models.find(model => model.id === 3n)
+  const mesh = models.find(model => model.id === 2n)
+  const root = models.find(model => model.id === 1n)
+  const restPose = bone.restPoses[0]
+  if (!(restPose instanceof FBX_restPose) || restPose.name !== "saved pose" ||
+      mesh.restPoses[0] !== restPose || root.restPoses[0] !== restPose ||
+      restPose.getMatrix(bone) !== matrix || restPose.isLocal(bone) !== true ||
+      restPose.isLocal(mesh) !== false || restPose.isLocal(root) !== false ||
+      Object.hasOwn(restPose, "nodes") || bone.bindPoses.length !== 1) {
+    throw new Error("Model rest-pose helpers must expose matrices and local/global flags without parser nodes")
+  }
+  const fails = message => {
+    let failed = false
+    try { fbx.getDeformations() } catch (error) { failed = error.message.includes(message) }
+    if (!failed) throw new Error("Expected rest-pose error: " + message)
+  }
+  localEntry.nodes.Local = field(2)
+  fails("Local flag")
+  localEntry.nodes.Local = field(1)
+  if (!fbx.getDeformations().restPoses[0].nodes[0].isLocal) {
+    throw new Error("Integer Local flags must be supported")
+  }
+  localEntry.nodes.Node = field(999n)
+  fails("rest pose references missing model")
+  localEntry.nodes.Node = field(3n)
+  localEntry.nodes.Matrix = field(new Float64Array(15))
+  fails("matrix Matrix")
+  return { passed: true }
+}
+
+function createFBXAnimationFixture() {
+  const fbx = createFBXModelFixture()
+  const props = values => values.map(value => new FBX_propertyPrimitive("test", value))
+  const field = value => [{ properties: props([value]), nodes: {} }]
+  const node = (id, name, nodes = {}) => ({ properties: props([id, name, ""]), nodes })
+  const properties = entries => ({ Properties70: [{ nodes: { P: entries.map(entry => ({
+    properties: props([entry[0], "", "", "", entry[1]]), nodes: {}
+  })) } }] })
+  const ticks = 46186158000n
+  Object.assign(fbx.nodes.Objects.nodes, {
+    AnimationStack: [
+      node(9n, "walk\0\x01AnimStack", properties([["LocalStart", -ticks], ["LocalStop", 2n * ticks]])),
+      node(17n, "shared layer"), node(18n, "empty")
+    ],
+    AnimationLayer: [
+      node(10n, "base\0\x01AnimLayer", properties([["Weight", 100], ["BlendMode", 0]])),
+      node(11n, "overlay", properties([["Weight", 25], ["Mute", false], ["BlendMode", 1]]))
+    ],
+    AnimationCurveNode: [
+      node(12n, "T\0\x01AnimCurveNode", properties([["d|X", 0], ["d|Y", 7], ["d|Z", 0]])),
+      node(13n, "visibility")
+    ],
+    AnimationCurve: [
+      node(14n, "x", {
+        Default: field(0), KeyVer: field(4008),
+        KeyTime: field(new BigInt64Array([-ticks, 0n, ticks])),
+        KeyValueFloat: field(new Float32Array([1, 2, 3])),
+        KeyAttrFlags: field(new Int32Array([4, 8])),
+        KeyAttrDataFloat: field(new Float32Array([0, 0, 0, 0, 1, 2, 3, 4])),
+        KeyAttrRefCount: field(new Int32Array([1, 2]))
+      }),
+      node(15n, "visibility", {
+        KeyTime: field(new BigInt64Array([0n, ticks * 2n])),
+        KeyValueFloat: field(new Float64Array([1, 0]))
+      }),
+      node(16n, "constant", { Default: field(7) })
+    ]
+  })
+  fbx.nodes.Connections.nodes.C.push(...[
+    ["OO", 10n, 9n], ["OO", 11n, 9n], ["OO", 10n, 17n],
+    ["OO", 12n, 10n], ["OO", 13n, 11n],
+    ["OP", 12n, 3n, "Lcl Translation"], ["OP", 13n, 2n, "Visibility"],
+    ["OP", 13n, 5n, "DiffuseFactor"],
+    ["OP", 14n, 12n, "d|X"], ["OP", 16n, 12n, "d|Y"], ["OP", 15n, 13n, "d|Visibility"]
+  ].map(values => ({ properties: props(values) })))
+  return fbx
+}
+
+function runFBXAnimationTests() {
+  const fbx = createFBXAnimationFixture()
+  const clips = fbx.getAnimations()
+  const models = fbx.getModels()
+  const bone = models.find(model => model.id === 3n)
+  const mesh = models.find(model => model.id === 2n)
+  const [clip, shared, empty] = clips
+  const [base, overlay] = clip.layers
+  const channel = base.getChannels(bone)[0]
+  const curve = channel.curves.get("d|X")
+  if (!(clip instanceof FBX_animation) || clips.length !== 3 ||
+      fbx.getAnimations() !== clips || fbx.getModels() !== models ||
+      clip.name !== "walk" || base.name !== "base" || channel.name !== "T" ||
+      clip.startTime !== -1 || clip.stopTime !== 2 || clip.duration !== 3 ||
+      shared.duration !== 2 || empty.duration !== null || empty.layers.length ||
+      shared.layers[0] !== base || bone.animations[0] !== clip || bone.animations[1] !== shared ||
+      mesh.animations.length !== 1 || mesh.animations[0] !== clip ||
+      models.find(model => model.id === 1n).animations.length ||
+      base.getChannels(mesh).length || channel.targets[0].model !== bone ||
+      channel.targets[0].property !== "Lcl Translation" || channel.properties.get("d|Z") !== 0 ||
+      overlay.properties.get("Weight") !== 25 || overlay.properties.get("Mute") !== false ||
+      overlay.properties.get("BlendMode") !== 1 ||
+      overlay.channels[0].targets[1].type !== "Material" || overlay.channels[0].targets[1].model !== null ||
+      overlay.channels[0].targets[1].property !== "DiffuseFactor") {
+    throw new Error("Animation helpers must preserve clips, shared layers, defaults, targets and model references")
+  }
+  if (!(curve instanceof FBX_animationCurve) || curve.times.join(",") !== "-1,0,1" ||
+      curve.keyTimes[0] !== -46186158000n || curve.values.join(",") !== "1,2,3" ||
+      curve.defaultValue !== 0 || curve.keyVersion !== 4008 ||
+      curve.keyAttributeFlags.join(",") !== "4,8" || curve.keyAttributeRefCounts.join(",") !== "1,2" ||
+      curve.keyAttributeData.length !== 8 ||
+      curve.keyTimes !== fbx.nodes.Objects.nodes.AnimationCurve[0].nodes.KeyTime[0].properties[0].value ||
+      channel.curves.get("d|Y").defaultValue !== 7 || channel.curves.get("d|Y").times.length ||
+      !(overlay.channels[0].curves.get("d|Visibility").values instanceof Float64Array) ||
+      bone.transform.translation.join(",") !== "0,0,0") {
+    throw new Error("Animation curves must retain exact ticks, seconds, values and packed attributes without applying them")
+  }
+  const visited = new Set()
+  const inspect = value => {
+    if (!value || typeof value !== "object" || visited.has(value) || ArrayBuffer.isView(value)) return
+    visited.add(value)
+    if (value instanceof FBX_node || value instanceof FBX_property || Object.hasOwn(value, "nodes")) {
+      throw new Error("Animation helpers must not expose parser nodes")
+    }
+    if (value instanceof Map) for (const entry of value.values()) inspect(entry)
+    else for (const entry of Object.values(value)) inspect(entry)
+  }
+  inspect(clips)
+  return { passed: true }
+}
+
+function runFBXAnimationValidationTests() {
+  const setField = (node, key, value) => {
+    node.nodes[key] = [{ properties: [new FBX_propertyPrimitive("test", value)], nodes: {} }]
+  }
+  const cases = [
+    ["key times or values", fbx => setField(fbx.nodes.Objects.nodes.AnimationCurve[0], "KeyValueFloat", new Float32Array([1]))],
+    ["key times or values", fbx => setField(fbx.nodes.Objects.nodes.AnimationCurve[0], "KeyTime", new BigInt64Array([0n, 2n, 1n]))],
+    ["key attributes", fbx => setField(fbx.nodes.Objects.nodes.AnimationCurve[0], "KeyAttrRefCount", new Int32Array([1, 1]))],
+    ["invalid channel connection", fbx => {
+      fbx.nodes.Connections.nodes.C.find(node => node.properties[1].value === 14n).properties[2].value = 999n
+    }],
+    ["invalid layer or target connection", fbx => {
+      fbx.nodes.Connections.nodes.C.find(node => node.properties[0].value === "OP" && node.properties[1].value === 12n)
+        .properties[2].value = 999n
+    }],
+    ["missing stack", fbx => {
+      fbx.nodes.Connections.nodes.C.find(node => node.properties[1].value === 10n).properties[2].value = 999n
+    }],
+    ["Duplicate FBX animation component", fbx => {
+      fbx.nodes.Connections.nodes.C.push(fbx.nodes.Connections.nodes.C.find(node => node.properties[1].value === 14n))
+    }],
+    ["time span", fbx => {
+      fbx.nodes.Objects.nodes.AnimationStack[0].nodes.Properties70[0].nodes.P[1].properties[4].value = -92372316000n
+    }]
+  ]
+  for (const [message, mutate] of cases) {
+    const fbx = createFBXAnimationFixture()
+    mutate(fbx)
+    let failed = false
+    try { fbx.getAnimations() } catch (error) { failed = error.message.includes(message) }
+    if (!failed) throw new Error("Expected animation error: " + message)
+  }
+  const fbx = createFBXAnimationFixture()
+  setField(fbx.nodes.Objects.nodes.AnimationCurve[0], "Default", NaN)
+  let failed = false
+  try { fbx.getModels() } catch (error) { failed = error.message.includes("default or key version") }
+  if (!failed) throw new Error("Invalid animations must not be cached as successful model loads")
+  setField(fbx.nodes.Objects.nodes.AnimationCurve[0], "Default", 0)
+  if (fbx.getModels().find(model => model.id === 3n).animations.length !== 2 || fbx.getAnimations().length !== 3) {
+    throw new Error("Animation parsing must recover cleanly after a failed load")
+  }
+  return { passed: true }
+}
+
+function runFBXBoneTransformTests() {
+  const fbx = createFBXModelFixture()
+  const boneNode = fbx.nodes.Objects.nodes.Model.find(node => node.properties[0].value === 3n)
+  for (const [name, values] of [["Lcl Translation", [1, 2, 3]], ["Lcl Rotation", [10, 20, 30]]]) {
+    boneNode.nodes.Properties70[0].nodes.P.push({
+      properties: [name, "", "", "", ...values].map(value => new FBX_propertyPrimitive("test", value)),
+      nodes: {}
+    })
+  }
+  const initial = fbx.getBoneTransforms()
+  if (initial.length !== 1 || initial[0].id !== 3n || initial[0].name !== "bone" ||
+      initial[0].translation.join(",") !== "1,2,3" || initial[0].rotation.join(",") !== "10,20,30") {
+    throw new Error("Bone transforms must expose authored local translations and rotations, excluding non-bone models")
+  }
+  const bone = fbx.getModels().find(model => model.id === 3n)
+  initial[0].translation[0] = 999
+  initial[0].rotation[0] = 999
+  if (bone.transform.translation[0] !== 1 || bone.transform.rotation[0] !== 10) {
+    throw new Error("Bone transform snapshots must not expose mutable model state")
+  }
+  bone.transform.setTranslation(-4, 5, 6).setRotation(40, 50, 60)
+  const current = fbx.getBoneTransforms()
+  if (current[0].translation.join(",") !== "-4,5,6" || current[0].rotation.join(",") !== "40,50,60" ||
+      initial[0].translation[1] !== 2 || initial[0].rotation[1] !== 20) {
+    throw new Error("Bone transforms must reflect current helper edits without changing previous snapshots")
+  }
+  const unrigged = createFBXModelFixture()
+  unrigged.nodes.Objects.nodes.Model = []
+  unrigged.nodes.Objects.nodes.Geometry = []
+  unrigged.nodes.Objects.nodes.Deformer = []
+  unrigged.nodes.Objects.nodes.Pose = []
+  unrigged.nodes.Connections.nodes.C = []
+  if (unrigged.getBoneTransforms().length) throw new Error("Files without bones must return no bone transforms")
+  return { passed: true }
+}
+
 function runFBXModelTests() {
   const fbx = createFBXModelFixture()
   const models = fbx.getModels()
@@ -227,7 +462,8 @@ function runFBXModelTests() {
       root.children.length !== 2 || !bone.isBone ||
       fbx.getModels() !== models || mesh.skins[0].clusters[0].bone !== bone ||
       mesh.skins[0].getInfluences(0)[0].weight !== 1 ||
-      bone.bindPoses[0].getMatrix(bone).length !== 16) {
+      bone.bindPoses[0].getMatrix(bone).length !== 16 ||
+      root.animations.length || fbx.getAnimations().length) {
     throw new Error("Model helpers must resolve hierarchy, shared instances, skins and bind poses")
   }
   const visited = new Set()
