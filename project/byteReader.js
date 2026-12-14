@@ -3,14 +3,25 @@ class ByteReader {
     this.bytes = bytes
     this.offset = 0
   }
+  /**
+   * @returns {boolean}
+   */
   hasMore() {
     return this.offset < this.bytes.length
   }
+  /**
+   * @param {number} length
+   * @returns {Uint8Array}
+   */
   readBytes(length) {
     const value = this.bytes.slice(this.offset, this.offset + length)
     this.offset += length
     return value
   }
+  /**
+   * @param {boolean} [aligned=false]
+   * @returns {number}
+   */
   readUint32(aligned = false) {
     if (aligned && this.offset % 4 !== 0) {
       this.offset += 4 - (this.offset % 4)
@@ -19,20 +30,34 @@ class ByteReader {
     this.offset += 4
     return value
   }
+  /**
+   * @returns {number}
+   */
   readUint8() {
     const value = this.bytes[this.offset]
     this.offset += 1
     return value
   }
+  /**
+   * @returns {string}
+   */
   readChar() {
     const value = String.fromCharCode(this.bytes[this.offset])
     this.offset += 1
     return value
   }
+  /**
+   * @param {number} length
+   * @returns {string}
+   */
   readString(length) {
     const value = String.fromCharCode(...this.readBytes(length))
     return value
   }
+  /**
+   * @param {boolean} [aligned=false]
+   * @returns {number}
+   */
   readInt16(aligned = false) {
     if (aligned && this.offset % 2 !== 0) {
       this.offset += 2 - (this.offset % 2)
@@ -41,10 +66,17 @@ class ByteReader {
     this.offset += 2
     return value
   }
+  /**
+   * @returns {boolean}
+   */
   readBoolean() {
     const value = this.readUint8() !== 0
     return value
   }
+  /**
+   * @param {boolean} [aligned=false]
+   * @returns {number}
+   */
   readInt32(aligned = false) {
     if (aligned && this.offset % 4 !== 0) {
       this.offset += 4 - (this.offset % 4)
@@ -53,6 +85,10 @@ class ByteReader {
     this.offset += 4
     return value
   }
+  /**
+   * @param {boolean} [aligned=false]
+   * @returns {number}
+   */
   readFloat32(aligned = false) {
     if (aligned && this.offset % 4 !== 0) {
       this.offset += 4 - (this.offset % 4)
@@ -61,6 +97,10 @@ class ByteReader {
     this.offset += 4
     return value
   }
+  /**
+   * @param {boolean} [aligned=false]
+   * @returns {bigint}
+   */
   readInt64(aligned = false) {
     if (aligned && this.offset % 8 !== 0) {
       this.offset += 8 - (this.offset % 8)
@@ -69,6 +109,10 @@ class ByteReader {
     this.offset += 8
     return value
   }
+  /**
+   * @param {boolean} [aligned=false]
+   * @returns {number}
+   */
   readFloat64(aligned = false) {
     if (aligned && this.offset % 8 !== 0) {
       this.offset += 8 - (this.offset % 8)
@@ -77,6 +121,11 @@ class ByteReader {
     this.offset += 8
     return value
   }
+  /**
+   * @param {boolean} [aligned=false]
+   * @param {number} [dataWidth=4]
+   * @returns {Promise<Uint8Array>}
+   */
   async FBX_array(aligned = false, dataWidth = 4) {
     if (aligned && this.offset % 4 !== 0) {
       this.offset += 4 - (this.offset % 4)
@@ -110,6 +159,10 @@ class ByteReader {
     }
     return decompressed
   }
+  /**
+   * @param {number} offset
+   * @returns {Uint8Array}
+   */
   readUntil(offset) {
     const value = this.bytes.slice(this.offset, offset)
     this.offset = offset
@@ -117,6 +170,11 @@ class ByteReader {
   }
 }
 
+/**
+ * Inflate a deflate-compressed Uint8Array using the browser's DecompressionStream API.
+ * @param {Uint8Array} data
+ * @returns {Promise<Uint8Array>}
+ */
 async function inflate(data) {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error("This browser does not support DecompressionStream")

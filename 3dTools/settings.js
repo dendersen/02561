@@ -847,6 +847,9 @@ class TextureBindGroup extends Source{
       this.textureView.hasUpdate()
     )
   }
+  getBuffer() {
+    return this.buffer.Get();
+  }
   Generate() {
     let textureBindGroupLayout = this.pipeline.getBindGroupLayout(0);
     this.memory = this.device.createBindGroup({

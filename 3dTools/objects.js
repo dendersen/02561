@@ -85,8 +85,90 @@ function pointDistance(p1,p2){
   );
 }
 
-class any3D{
+class DrawAble3D{
+  constructor(device, pipeline){
+    this.device = device;
+    this.pipeline = pipeline;
+  }
+  draw(positions, colors, texcoords){
+    throw new Error("draw method must be implemented by subclass");
+  }
+  drawTo(pass, pipeline){
+    if (
+      !this.positionBuffer || !this.colorBuffer || !this.texcoordBuffer ||
+      this.geometryHasChanged()
+    ) {
+      const positions = [];
+      const colors = [];
+      const texcoords = [];
+      this.draw(positions, colors, texcoords);
+      const flatPositions = flatten(positions);
+      const flatColors = flatten(colors);
+      const flatTexcoords = flatten(texcoords);
+      for (const [name, data] of [
+        ["positionBuffer", flatPositions],
+        ["colorBuffer", flatColors],
+        ["texcoordBuffer", flatTexcoords],
+      ]) {
+        if (!this[name] || this[name].size !== data.byteLength) {
+          if (this[name]) {
+            this[name].destroy();
+          }
+          this[name] = this.device.createBuffer({
+            size: data.byteLength,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+          });
+        }
+        this.device.queue.writeBuffer(this[name], 0, data);
+      }
+      this.drawVertexCount = positions.length;
+      if (this.cacheGeometry) {
+        this.cacheGeometry();
+      }
+    }
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.getTextureBindGroup().Get());
+    pass.setVertexBuffer(0, this.positionBuffer);
+    pass.setVertexBuffer(1, this.colorBuffer);
+    pass.setVertexBuffer(2, this.texcoordBuffer);
+    pass.draw(this.drawVertexCount);
+  }
+    geometryHasChanged(){
+    if (!this.geometryCache) {
+      return true;
+    }
+    for (const name of ["vertexes", "colors", "faces", "texcoords"]) {
+      const data = this[name];
+      const cached = this.geometryCache[name];
+      if (data.length !== cached.lengths.length) {
+        return true;
+      }
+      let offset = 0;
+      for (let i = 0; i < data.length; i++) {
+        const row = data[i];
+        if (row.length !== cached.lengths[i]) {
+          return true;
+        }
+        for (let j = 0; j < row.length; j++) {
+          if (row[j] !== cached.values[offset++]) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  getTextureBindGroup(){
+    if (this.textureBindGroup) {
+      return this.textureBindGroup;
+    }
+    return getDefaultTextureGroup(this.device, this.pipeline);
+  }
+}
+
+class any3D extends DrawAble3D{
   constructor(device, pipeline, vertexes, colors, faces, texturePath = undefined, textureBindGroup = undefined, texcoords = []){
+    super(device, pipeline);
     this.device = device;
     this.vertexes = vertexes;
     this.texturePath = texturePath;
@@ -142,31 +224,6 @@ class any3D{
     this.colorBuffer = null;
     this.texcoordBuffer = null;
   }
-  geometryHasChanged(){
-    if (!this.geometryCache) {
-      return true;
-    }
-    for (const name of ["vertexes", "colors", "faces", "texcoords"]) {
-      const data = this[name];
-      const cached = this.geometryCache[name];
-      if (data.length !== cached.lengths.length) {
-        return true;
-      }
-      let offset = 0;
-      for (let i = 0; i < data.length; i++) {
-        const row = data[i];
-        if (row.length !== cached.lengths[i]) {
-          return true;
-        }
-        for (let j = 0; j < row.length; j++) {
-          if (row[j] !== cached.values[offset++]) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
   cacheGeometry(){
     this.geometryCache = {};
     for (const name of ["vertexes", "colors", "faces", "texcoords"]) {
@@ -186,44 +243,6 @@ class any3D{
       }
       this.geometryCache[name] = { lengths, values };
     }
-  }
-  drawTo(pass, pipeline){
-    if (
-      !this.positionBuffer || !this.colorBuffer || !this.texcoordBuffer ||
-      this.geometryHasChanged()
-    ) {
-      const positions = [];
-      const colors = [];
-      const texcoords = [];
-      this.draw(positions, colors, texcoords);
-      const flatPositions = flatten(positions);
-      const flatColors = flatten(colors);
-      const flatTexcoords = flatten(texcoords);
-      for (const [name, data] of [
-        ["positionBuffer", flatPositions],
-        ["colorBuffer", flatColors],
-        ["texcoordBuffer", flatTexcoords],
-      ]) {
-        if (!this[name] || this[name].size !== data.byteLength) {
-          if (this[name]) {
-            this[name].destroy();
-          }
-          this[name] = this.device.createBuffer({
-            size: data.byteLength,
-            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-          });
-        }
-        this.device.queue.writeBuffer(this[name], 0, data);
-      }
-      this.drawVertexCount = positions.length;
-      this.cacheGeometry();
-    }
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.textureBindGroup.Get());
-    pass.setVertexBuffer(0, this.positionBuffer);
-    pass.setVertexBuffer(1, this.colorBuffer);
-    pass.setVertexBuffer(2, this.texcoordBuffer);
-    pass.draw(this.drawVertexCount);
   }
 }
 
@@ -488,6 +507,28 @@ class Background extends Quad {
     ];
     super(device, pipeline, vertices, colors, texturePath, textureBindGroup, []);
   }
+}
+
+class FBX_3D extends DrawAble3D {
+  /**
+   * @param {GPUDevice} device 
+   * @param {GPURenderPipeline} pipeline 
+   * @param {FBX} fbx 
+   */
+  constructor(device, pipeline, fbx) {
+    let objectsNode = fbx.getObjects();
+    if (!objectsNode) {
+      throw new Error("FBX file does not contain an 'Objects' node.");
+    }
+    let deformers = objectsNode.nodes["Deformer"];
+    let models = objectsNode.nodes["Model"];
+    let geometry = objectsNode.nodes["Geometry"];
+    let poses = objectsNode.nodes["Pose"];
+    let attributes = objectsNode.nodes["NodeAttribute"];
+    var vertexGroups = fbx.getVertexes();
+    super(device, pipeline, [], [], []);
+  }
+  draw(positions, colors, texcoords){}
 }
 
 console.log("Objects.js loaded");

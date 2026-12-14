@@ -1,0 +1,68 @@
+"use strict";
+
+var __RENDER__ = false;
+var __depthTexture__;
+var canvasColor = vec4(0.3921, 0.5843, 0.9294, 1.0);
+
+function StartRender(device, context, pipeline, objects, camera) {
+  console.log("requesting render start");
+  __RENDER__ = true;
+  requestAnimationFrame(ts => __render(device, context, pipeline, ts, objects, camera));
+}
+function StopRender() {
+  console.log("requesting render stop");
+  __RENDER__ = false;
+}
+
+/**
+ * Render a frame using the given GPU device, context, and pipeline.
+ * @param {GPUDevice} device 
+ * @param {GPUCanvasContext} context 
+ * @param {GPURenderPipeline} pipeline 
+ * @param {number} timestamp 
+ * @param {any3D[]} objects
+ * @param {Camera} camera
+ */
+function __render(device, context, pipeline, timestamp, objects, camera) {
+  const encoder = device.createCommandEncoder();
+  if (
+    __depthTexture__ === undefined ||
+    __depthTexture__.width !== context.canvas.width ||
+    __depthTexture__.height !== context.canvas.height
+  ) {
+    if (__depthTexture__) {
+      __depthTexture__.destroy();
+    }
+    __depthTexture__ = device.createTexture({
+      size: [context.canvas.width, context.canvas.height, 1],
+      format: "depth24plus",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [{
+      view: context.getCurrentTexture().createView(),
+      loadOp: "clear",
+      storeOp: "store",
+      clearValue: canvasColor,
+    }],
+    depthStencilAttachment: {
+      view: __depthTexture__.createView(),
+      depthClearValue: 1,
+      depthLoadOp: "clear",
+      depthStoreOp: "store",
+    },
+  });
+  const cameraMvp = camera.Get();
+  for (let i = 0; i < objects.length; i++) {
+    const drawable = objects[i];
+    drawable.drawTo(pass, pipeline);
+  }
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  if (__RENDER__){
+    requestAnimationFrame(ts => __render(device, context, pipeline, ts, objects, camera));
+  }else{
+    console.log("Render finished.");
+  }
+}
