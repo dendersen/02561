@@ -73,15 +73,12 @@ class FBX_header {
     this.padding = reader.readBytes(2)
     this.version = reader.readUint32()
 
-    
     if (this.name !== 'Kaydara FBX Binary  \0') {
-      throw new Error('Invalid FBX header, name mismatch, expected "Kaydara FBX Binary  ", got "' + this.name + '"')
+      throw new Error(`Invalid FBX header, name mismatch, expected "Kaydara FBX Binary  ", got "${this.name}"`)
     }
-    if (this.padding[0] != 0x1A || this.padding[1] != 0x00) {
+    if (this.padding[0] !== 0x1A || this.padding[1] !== 0x00) {
       throw new Error("Invalid FBX header, padding mismatch, expected [0x1A, 0x00], got " + this.padding[0].toString(16) + ", " + this.padding[1].toString(16))
     }
-    
-    console.log("FBX header validated successfully, version: " + this.version)
   }
 }
 
@@ -263,7 +260,7 @@ class FBX{
     if (this.header.version >= 7500) {
       throw new Error("FBX versions 7500 and newer require 64-bit node headers")
     }
-    if (this.reader.offset != 27) {
+    if (this.reader.offset !== 27) {
       throw new Error("Unexpected FBX header length: " + this.reader.offset)
     }
     /** @type {Record<string, FBXParsedNode> & {Objects?: FBXObjectsNode, Connections?: FBXConnectionsNode}} */
@@ -308,7 +305,9 @@ class FBX{
    * @returns {FBXDeformations}
    */
   getDeformations() {
-    const objects = this.getObjects().nodes;
+    const objectsNode = this.getObjects();
+    if (!objectsNode) throw new Error("FBX file does not contain an 'Objects' node.");
+    const objects = objectsNode.nodes;
     const models = new Map((objects.Model || []).map(node => [node.properties[0].value, node]));
     const geometries = new Map((objects.Geometry || []).map(node => [node.properties[0].value, node]));
     const deformers = new Map((objects.Deformer || []).map(node => [node.properties[0].value, node]));
@@ -451,8 +450,9 @@ class FBX{
   // Each geometry includes its connected models and their unfolded Properties70.
   /** @returns {FBXGeometryData[][]} */
   getGeometry() {
-    let out = []
-    const objects = this.getObjects().nodes;
+    const objectsNode = this.getObjects();
+    if (!objectsNode) throw new Error("FBX file does not contain an 'Objects' node.");
+    const objects = objectsNode.nodes;
     const models = new Map((objects.Model || []).map(model =>
       [model.properties[0].value, model]
     ));
@@ -508,22 +508,13 @@ class FBX{
         materials: modelMaterials.get(destination) || []
       });
     }
-    for (let node in this.getObjects().nodes) {
-      switch (node) {
-        case "Geometry":
-          const groups = geometryData(this.getObjects().nodes[node], geometryModels);
-          for (let i = 0; i < groups.length; i++) {
-            const id = objects.Geometry[i].properties[0].value;
-            groups[i].skins = skins.filter(skin => skin.geometryIds.includes(id));
-          }
-          out.push(groups);
-          break;
-        default:
-          // console.warn(`Unhandled node type: ${node}`);
-          break
-      }
+    if (!Object.hasOwn(objects, "Geometry")) return [];
+    const groups = geometryData(objects.Geometry, geometryModels);
+    for (let i = 0; i < groups.length; i++) {
+      const id = objects.Geometry[i].properties[0].value;
+      groups[i].skins = skins.filter(skin => skin.geometryIds.includes(id));
     }
-    return out
+    return [groups];
   }
   /**
    * Snapshot current local bone transforms, including edits through model helpers.
@@ -689,10 +680,8 @@ class FBX_unfoldAction {
   apply(name, target, actions){
     if (actions.length == 0)
       return target;
-    let temp = actions[0].apply(name, target, actions.slice(1))
-    if (temp)
-      return temp;
-    return null;
+    const result = actions[0].apply(name, target, actions.slice(1));
+    return result === null || result === undefined ? null : result;
   }
 }
 class FBX_unfoldNode extends FBX_unfoldAction {
@@ -735,7 +724,7 @@ class FBX_unfoldNode extends FBX_unfoldAction {
     for (let nodeName of this.nodeNames) {
       if (target.nodes[nodeName]) {
         nodeSets[nodeName] = target.nodes[nodeName]
-      }else{
+      } else {
         console.warn(`[${name}] Node not found:`, nodeName);
         return null;
       }
@@ -744,16 +733,14 @@ class FBX_unfoldNode extends FBX_unfoldAction {
       if (this.exactCount && nodeSets[nodeName].length != this.count) {
         console.warn(`[${name}] Expected exactly ${this.count} node(s) but found:`, nodeSets[nodeName].length, "of", nodeName);
         return null;
-      }else{
-        nodeSets[nodeName] = nodeSets[nodeName]
       }
     }
     let out = {}
     for (let nodeName of this.nodeNames) {
       let tempAll = []
       for (let node of nodeSets[nodeName]) {
-        let temp = actions[0].apply(name, node, actions.slice(1))
-        if (!temp) {
+        const temp = actions[0].apply(name, node, actions.slice(1));
+        if (temp === null || temp === undefined) {
           console.warn(`[${name}] Failed to unfold node:`, nodeName, node);
           return null;
         }
@@ -849,7 +836,7 @@ class FBX_actionPerList extends FBX_unfoldAction{
     let results = [];
     for (let item of /** @type {unknown[]} */ (target)) {
       let result = actions[0].apply(name, item, actions.slice(1));
-      if (!result) {
+      if (result === null || result === undefined) {
         console.warn(`[${name}] Action failed for item:`, item);
         return null;
       }
@@ -889,25 +876,20 @@ class FBX_unfoldSplit extends FBX_unfoldAction{
    * @returns {unknown}
    */
   apply(name, target, actions) {
-    let sourceName = ""
+    const sourceName = target.name;
     let out = null;
-    try {
-      sourceName = target.name;
-    } catch (e) {
-      console.error(`Error processing target nodes for ${name}:`, e);
-    }
-    for (let map of this.nameMap) {
+    for (const map of this.nameMap) {
       let [sourceKey, targetKey] = map;
-      if (sourceName == sourceKey) {
-        let temp = unfold(targetKey, target, `${name} -> ${sourceName}`);
-        if (!temp){
+      if (sourceName === sourceKey) {
+        const temp = unfold(targetKey, target, `${name} -> ${sourceName}`);
+        if (temp === null || temp === undefined) {
           console.warn(`[${name} -> ${sourceName}] Unfolder returned null for target key: ${targetKey}`);
           return null;
         }
         out = temp;
       }
     }
-    if (!out) {
+    if (out === null) {
       console.warn(`[${name} -> ${sourceName}] No matching name map found for target:`, target);
       return null;
     }
@@ -1355,6 +1337,52 @@ class FBX_animationCurve {
     this.keyAttributeData = data instanceof Float32Array || data instanceof Float64Array ? data : new Float32Array();
     this.keyAttributeRefCounts = counts instanceof Int32Array ? counts : new Int32Array();
   }
+  /**
+   * Evaluate a key curve at an absolute time in seconds.
+   * @param {number} time
+   * @returns {number | null}
+   */
+  evaluate(time) {
+    if (!Number.isFinite(time)) throw new Error("FBX animation curve time must be finite.");
+    if (this.values.length === 0) return this.defaultValue;
+    if (time <= this.times[0]) return this.values[0];
+    const last = this.values.length - 1;
+    if (time >= this.times[last]) return this.values[last];
+    let low = 0, high = this.times.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (this.times[middle] <= time) low = middle + 1;
+      else high = middle;
+    }
+    const left = low - 1;
+    const right = left + 1;
+    if (time === this.times[left]) return this.values[left];
+    let flag = 4;
+    if (this.keyAttributeFlags.length) {
+      if (this.keyAttributeRefCounts.length === this.keyAttributeFlags.length) {
+        let keyCount = 0;
+        const record = this.keyAttributeRefCounts.findIndex(count => {
+          keyCount += count;
+          return left < keyCount;
+        });
+        flag = this.keyAttributeFlags[record < 0 ? this.keyAttributeFlags.length - 1 : record];
+      } else {
+        flag = this.keyAttributeFlags[Math.min(left, this.keyAttributeFlags.length - 1)];
+      }
+    }
+    switch (flag & 0x0e) {
+      case 2:
+        return this.values[left];
+      case 4: {
+        const amount = (time - this.times[left]) / (this.times[right] - this.times[left]);
+        return this.values[left] + (this.values[right] - this.values[left]) * amount;
+      }
+      case 8:
+        throw new Error(`FBX animation curve ${this.id} uses unsupported cubic interpolation.`);
+      default:
+        throw new Error(`FBX animation curve ${this.id} uses unsupported interpolation flags ${flag}.`);
+    }
+  }
 }
 
 class FBX_animationChannel {
@@ -1386,6 +1414,8 @@ class FBX_animationLayer {
 }
 
 class FBX_animation {
+  /** @type {Map<FBX_model, Map<string, FBXPropertyData>>} */
+  #baseValues = new Map();
   /**
    * Use the declared local time span, falling back to the key range when absent.
    * @param {FBXObjectNode} node
@@ -1432,6 +1462,82 @@ class FBX_animation {
   get duration() {
     return this.startTicks === null || this.stopTicks === null
       ? null : FBX_timeToSeconds(this.stopTicks - this.startTicks);
+  }
+  /**
+   * Apply this clip at an absolute time in seconds. Override layers are evaluated
+   * in order; additive layers are rejected and non-model targets are skipped.
+   * @param {number} time
+   * @returns {this}
+   */
+  apply(time) {
+    if (!Number.isFinite(time)) throw new Error("FBX animation time must be finite.");
+    /** @type {Map<FBX_model, Map<string, FBXPropertyData>>} */
+    const values = new Map();
+    const baseValue = (model, property) => {
+      if (!this.#baseValues.has(model)) this.#baseValues.set(model, new Map());
+      const modelValues = this.#baseValues.get(model);
+      if (!modelValues.has(property)) {
+        const fallback = property === "Lcl Scaling" ? [1, 1, 1]
+          : property === "Lcl Translation" || property === "Lcl Rotation" ? [0, 0, 0]
+            : property === "Visibility" ? 1 : 0;
+        const original = model.properties.get(property, fallback);
+        modelValues.set(property, Array.isArray(original) ? original.slice() : original);
+      }
+      return modelValues.get(property);
+    };
+    for (const layer of this.layers) {
+      const muted = layer.properties.get("Mute", false);
+      if (muted === true || muted === 1) continue;
+      if (muted !== false && muted !== 0) {
+        throw new Error(`Invalid FBX animation layer ${layer.id} mute flag.`);
+      }
+      const weight = layer.properties.get("Weight", 100);
+      if (typeof weight !== "number" || !Number.isFinite(weight) || weight < 0 || weight > 100) {
+        throw new Error(`Invalid FBX animation layer ${layer.id} weight.`);
+      }
+      const blendMode = layer.properties.get("BlendMode", 0);
+      if (blendMode !== 0) {
+        throw new Error(`Unsupported FBX animation layer ${layer.id} blend mode ${blendMode}.`);
+      }
+      for (const channel of layer.channels) {
+        const componentNames = new Set([...channel.properties.names, ...channel.curves.keys()]);
+        for (const target of channel.targets) {
+          if (!target.model) continue;
+          if (!values.has(target.model)) values.set(target.model, new Map());
+          const modelValues = values.get(target.model);
+          let current = modelValues.has(target.property)
+            ? modelValues.get(target.property) : baseValue(target.model, target.property);
+          let next = Array.isArray(current) ? current.slice() : current;
+          let changed = false;
+          for (const component of componentNames) {
+            if (!component.startsWith("d|")) continue;
+            const name = component.slice(2);
+            const curve = channel.curves.get(component);
+            const sample = curve?.evaluate(time);
+            const componentDefault = channel.properties.get(component);
+            const value = sample ?? componentDefault;
+            if (typeof value !== "number" || !Number.isFinite(value)) continue;
+            const axis = "XYZ".indexOf(name);
+            if (axis >= 0) {
+              const defaults = target.property === "Lcl Scaling" ? [1, 1, 1] : [0, 0, 0];
+              if (!Array.isArray(next)) next = defaults;
+              next = next.slice();
+              const previous = typeof next[axis] === "number" ? next[axis] : defaults[axis];
+              next[axis] = previous + (value - previous) * weight / 100;
+            } else {
+              const previous = typeof next === "number" ? next : 0;
+              next = previous + (value - previous) * weight / 100;
+            }
+            changed = true;
+          }
+          if (changed) modelValues.set(target.property, next);
+        }
+      }
+    }
+    for (const [model, properties] of values) {
+      for (const [property, value] of properties) model.properties.set(property, value);
+    }
+    return this;
   }
 }
 
@@ -1556,7 +1662,7 @@ function unfold(key, data, name = undefined) {
     name = key;
   }
   let unfolder = def(name);
-  if (Object.keys(unfoldMethods).includes(key)) {
+  if (Object.hasOwn(unfoldMethods, key)) {
     unfolder = unfoldMethods[key];
   }
   if (broken.includes(key)){
@@ -1641,12 +1747,12 @@ function readTextures(objects, connections) {
  * @returns {Promise<FBX | undefined>}
  */
 async function loadFBX(filePath) {
-  const response = /** @type {Response & {bytes(): Promise<Uint8Array>}} */ (await fetch(filePath))
-  const bytes = await response.bytes()
+  const response = await fetch(filePath);
   if (!response.ok) {
     console.error('Failed to load FBX file:', response.statusText)
     return
   }
+  const bytes = new Uint8Array(await response.arrayBuffer());
   const fbx = await FBX.parse(bytes)
   return fbx
 }

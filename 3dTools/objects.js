@@ -515,17 +515,22 @@ class Background extends Quad {
   }
 }
 
-function triangulate(faces) {
+function triangulate(polygons) {
   const triangulated = [];
-  for (let i = 0; i < faces.length; i++) {
-    const face = faces[i];
+  for (let i = 0; i < polygons.length; i++) {
+    const face = polygons[i];
     if (face.length === 3) {
       triangulated.push(face);
     } else if (face.length === 4) {
       triangulated.push([face[0], face[1], face[2]]);
       triangulated.push([face[2], face[3], face[0]]);
     } else {
-      throw new Error("Only triangles and quads are supported.");
+      let all = face[0];
+      let prev = face[1]
+      for (let j = 2; j < face.length; j++) {
+        triangulated.push([all, prev, face[j]]);
+        prev = face[j];
+      }
     }
   }
   return triangulated;

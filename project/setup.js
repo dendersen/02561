@@ -240,6 +240,26 @@ async function setupCamera(){
   return camera;
 }
 
+/** @param {HTMLCanvasElement} canvas */
+function setupResolution(canvas) {
+  const width = canvas.width;
+  const height = canvas.height;
+  const slider = new Slider(25, 200, 100, 1, true, "resolution scale (%)");
+  slider.input.setAttribute("aria-label", "resolution scale (%)");
+  const output = document.createElement("output");
+  output.textContent = "100%";
+  slider.input.insertAdjacentElement("afterend", output);
+  slider.input.addEventListener("input", () => {
+    const scale = slider.Get() / 100;
+    const scaledWidth = Math.max(1, Math.round(width * scale));
+    const scaledHeight = Math.max(1, Math.round(height * scale));
+    if (canvas.width !== scaledWidth) canvas.width = scaledWidth;
+    if (canvas.height !== scaledHeight) canvas.height = scaledHeight;
+    output.textContent = `${slider.Get()}%`;
+  });
+  return slider;
+}
+
 /**
  * Read enabled per-axis FBX transform limits, including model template defaults.
  * @param {FBX_model} bone
@@ -277,12 +297,17 @@ function getModelBoneLimits(fbx) {
   const template = modelDefinition?.nodes.PropertyTemplate?.find(node =>
     node.properties[0]?.value === "FbxNode");
   const defaults = new FBX_properties(template?.nodes.Properties70 ? unfold("Properties70", template) : []);
+  const depth = bone => {
+    let result = 0;
+    for (let parent = bone.parent; parent; parent = parent.parent) result++;
+    return result;
+  };
   return fbx.getModels().filter(model => model.isBone).map(bone => {
     const limits = getBoneLimits(bone, defaults);
     const hasLimits = [...limits.translation, ...limits.rotation].some(limit =>
       limit.min !== null || limit.max !== null);
     return { bone, limits, hasLimits };
-  }).sort((a, b) => Number(b.hasLimits) - Number(a.hasLimits));
+  }).sort((a, b) => depth(a.bone) - depth(b.bone));
 }
 
 /** Edit a bone's absolute local translation (FBX units) and Euler rotation (degrees). */
@@ -305,7 +330,7 @@ class BoneControll{
       const wrapper = document.createElement("span");
       wrapper.append(" +/- ", span);
       slider.input.insertAdjacentElement("afterend", wrapper);
-      const state = { input: span, override: null, fallback: null };
+      const state = { input: span, override: null, fallback: null, animation: null };
       this.spans.set(slider, state);
       span.addEventListener("input", () => span.setCustomValidity(""));
       span.addEventListener("change", () => {
@@ -321,7 +346,8 @@ class BoneControll{
         }
         span.setCustomValidity("");
         const previous = slider.Get();
-        state.override = { min, max };
+        if (state.animation) state.animation = { min, max };
+        else state.override = { min, max };
         slider.input.min = min;
         slider.input.max = max;
         slider.input.value = previous;
@@ -344,7 +370,7 @@ class BoneControll{
         min: limit.min ?? Math.min(value - halfSpan, limit.max ?? value - halfSpan),
         max: limit.max ?? Math.max(value + halfSpan, limit.min ?? value + halfSpan)
       };
-      const { min, max } = state.override ?? {
+      const { min, max } = state.animation ?? state.override ?? {
         min: limit.min ?? state.fallback.min, max: limit.max ?? state.fallback.max
       };
       slider.input.min = Math.min(value, min);
@@ -360,6 +386,15 @@ class BoneControll{
     this.translationSpan ??= Math.max(1, Math.hypot(...translation));
     sync(this.translation, translation, this.limits.translation, this.translationSpan);
     sync(this.rotation, rotation, this.limits.rotation, 180);
+  }
+  /** @param {{translation: ({min: number, max: number} | null)[], rotation: ({min: number, max: number} | null)[]} | null} ranges */
+  setAnimationRanges(ranges) {
+    for (const kind of ["translation", "rotation"]) {
+      this[kind].forEach((slider, axis) => {
+        this.spans.get(slider).animation = ranges?.[kind][axis] ?? null;
+      });
+    }
+    this.setSliders();
   }
   /** @returns {boolean} whether the bone was changed */
   updateBone(){
@@ -393,8 +428,11 @@ const UPLOAD_MODEL = "upload";
 async function main() {
   const { device, context, pipeline } = await setup();
   const camera = await setupCamera();
+  setupResolution(context.canvas);
   const objects = [];
-  StartRender(device, context, pipeline, objects, camera);
+  let modelControls = null;
+  StartRender(device, context, pipeline, objects, camera, timestamp => modelControls?.update(timestamp));
+  const pauseButton = document.getElementById("animation-pause");
 
   const modelDrop = new DropDown([...MODEL_FILES, UPLOAD_MODEL], MODEL_FILES[0], "select model");
   const uploadOption = modelDrop.input.querySelector(`option[value="${UPLOAD_MODEL}"]`);
@@ -424,9 +462,10 @@ async function main() {
       const drawable = new FBX_3D(device, pipeline, fbx);
       // A newer selection finished first; drop this one.
       if (id !== request) return;
+      modelControls?.dispose();
       while (settings.lastChild !== modelControlsStart) settings.lastChild.remove();
       for (const old of objects.splice(0, objects.length, drawable)) old.destroy();
-      createModelControls(fbx, deformers, bones);
+      modelControls = createModelControls(fbx, deformers, bones, pauseButton);
       shown = value;
       modelDrop.input.value = value;
     } catch (error) {
@@ -471,6 +510,53 @@ async function main() {
 }
 
 /**
+ * Ranges of keyed bone translation and rotation components, padded by five percent.
+ * @param {FBX_animation} clip
+ * @returns {Map<FBX_model, {translation: ({min: number, max: number} | null)[], rotation: ({min: number, max: number} | null)[]}>}
+ */
+function animationBoneRanges(clip) {
+  const ranges = new Map();
+  for (const layer of clip.layers) {
+    if (layer.properties.get("Mute", false)) continue;
+    for (const channel of layer.channels) {
+      for (const target of channel.targets) {
+        if (!target.model?.isBone) continue;
+        const kind = target.property === "Lcl Translation" ? "translation"
+          : target.property === "Lcl Rotation" ? "rotation" : null;
+        if (!kind) continue;
+        if (!ranges.has(target.model)) {
+          ranges.set(target.model, { translation: [null, null, null], rotation: [null, null, null] });
+        }
+        const axes = ranges.get(target.model)[kind];
+        for (let axis = 0; axis < 3; axis++) {
+          const component = `d|${"XYZ"[axis]}`;
+          const curve = channel.curves.get(component);
+          const values = curve?.values.length ? curve.values
+            : [curve?.defaultValue ?? channel.properties.get(component)];
+          for (const value of values) {
+            if (typeof value !== "number" || !Number.isFinite(value)) continue;
+            const range = axes[axis];
+            if (range) {
+              range.min = Math.min(range.min, value);
+              range.max = Math.max(range.max, value);
+            } else axes[axis] = { min: value, max: value };
+          }
+        }
+      }
+    }
+  }
+  for (const range of ranges.values()) {
+    for (const axis of [...range.translation, ...range.rotation]) {
+      if (!axis) continue;
+      const margin = Math.max((axis.max - axis.min) * 0.05, Math.abs(axis.min) * 0.05, Math.abs(axis.max) * 0.05, 0.01);
+      axis.min -= margin;
+      axis.max += margin;
+    }
+  }
+  return ranges;
+}
+
+/**
  * Poses listed in the pose dropdown: rest poses, or bind poses when the file has none.
  * @param {FBXDeformations} deformers
  */
@@ -481,12 +567,13 @@ function modelPoses(deformers) {
 }
 
 /**
- * Add the pose dropdown and bone sliders for one model to #settings.
+ * Add pose and animation dropdowns and bone sliders for one model to #settings.
  * @param {FBX} fbx
  * @param {FBXDeformations} deformers
  * @param {ReturnType<typeof getModelBoneLimits>} [bones]
+ * @param {HTMLButtonElement | null} [pauseButton]
  */
-function createModelControls(fbx, deformers, bones) {
+function createModelControls(fbx, deformers, bones, pauseButton = null) {
   const poses = modelPoses(deformers);
   new DocItem(document.createElement("br"))
   const poseNames = poses.map(pose => pose.name);
@@ -495,15 +582,101 @@ function createModelControls(fbx, deformers, bones) {
   const drop = new DropDown([ORIGINAL_POSE, ...poseNames, CUSTOM_POSE], ORIGINAL_POSE, "select pose");
   // Nothing has been customized yet; boneUpdate enables it after the first slider edit.
   drop.input.querySelector(`option[value="${CUSTOM_POSE}"]`).disabled = true;
+  const clips = fbx.getAnimations();
+  const animationDrop = new DropDown(["None", ...clips.map((_, index) => String(index))], "None", "select animation");
+  clips.forEach((clip, index) => { animationDrop.input.options[index + 1].textContent = clip.name; });
+  animationDrop.input.disabled = clips.length === 0;
   bones ??= getModelBoneLimits(fbx);
   const controllers = bones.map(({ bone, limits }) => new BoneControll(bone, limits));
+  let clip = null;
+  let paused = false;
+  let elapsed = 0;
+  let lastTime = null;
+  const revisions = new Map();
+  const syncSliders = () => {
+    for (const controller of controllers) {
+      if (revisions.get(controller.bone) !== controller.bone.properties.revision) {
+        controller.setSliders();
+        revisions.set(controller.bone, controller.bone.properties.revision);
+      }
+    }
+  };
+  const pause = () => {
+    paused = true;
+    lastTime = null;
+    if (pauseButton) pauseButton.textContent = "Resume";
+  };
+  const clearAnimation = () => {
+    clip = null;
+    elapsed = 0;
+    lastTime = null;
+    animationDrop.input.value = "None";
+    animationDrop.updated = false;
+    if (pauseButton) pauseButton.hidden = true;
+    for (const controller of controllers) controller.setAnimationRanges(null);
+  };
+  const onPause = () => {
+    if (!clip) return;
+    if (paused) {
+      paused = false;
+      lastTime = null;
+      pauseButton.textContent = "Pause";
+    } else pause();
+  };
+  pauseButton?.addEventListener("click", onPause);
+  const apply = time => {
+    try {
+      clip.apply(time);
+      syncSliders();
+    } catch (error) {
+      console.error(error);
+      const name = clip.name;
+      clearAnimation();
+      alert(`Could not play animation "${name}": ${error.message}`);
+    }
+  };
+  animationDrop.input.addEventListener("change", () => {
+    const value = animationDrop.input.value;
+    clearAnimation();
+    if (value === "None") return;
+    clip = clips[Number(value)];
+    animationDrop.input.value = value;
+    paused = false;
+    if (pauseButton) {
+      pauseButton.hidden = false;
+      pauseButton.textContent = "Pause";
+    }
+    const ranges = animationBoneRanges(clip);
+    for (const controller of controllers) controller.setAnimationRanges(ranges.get(controller.bone) ?? null);
+    apply(clip.startTime ?? 0);
+  });
   for (const controller of controllers) {
-    const update = () => boneUpdate([controller], drop, fbx);
+    const update = () => {
+      if (clip && !paused) pause();
+      boneUpdate([controller], drop, fbx);
+    };
     for (const slider of [...controller.translation, ...controller.rotation]) {
       slider.input.addEventListener("input", update);
     }
   }
-  drop.input.addEventListener("change", () => boneUpdate(controllers, drop, fbx));
+  drop.input.addEventListener("change", () => {
+    clearAnimation();
+    boneUpdate(controllers, drop, fbx);
+  });
+  return {
+    update(timestamp) {
+      if (clip && !paused) {
+        if (lastTime !== null) elapsed += Math.max(0, timestamp - lastTime) / 1000;
+        lastTime = timestamp;
+        const duration = clip.duration;
+        apply((clip.startTime ?? 0) + (duration > 0 ? elapsed % duration : 0));
+      } else syncSliders();
+    },
+    dispose() {
+      clearAnimation();
+      pauseButton?.removeEventListener("click", onPause);
+    }
+  };
 }
 
 /**

@@ -4,10 +4,10 @@ var __RENDER__ = false;
 var __depthTexture__;
 var canvasColor = vec4(0.3921, 0.5843, 0.9294, 1.0);
 
-function StartRender(device, context, pipeline, objects, camera) {
+function StartRender(device, context, pipeline, objects, camera, update) {
   console.log("requesting render start");
   __RENDER__ = true;
-  requestAnimationFrame(ts => __render(device, context, pipeline, ts, objects, camera));
+  requestAnimationFrame(ts => __render(device, context, pipeline, ts, objects, camera, update));
 }
 function StopRender() {
   console.log("requesting render stop");
@@ -22,8 +22,10 @@ function StopRender() {
  * @param {number} timestamp 
  * @param {any3D[]} objects
  * @param {Camera} camera
+ * @param {(timestamp: number) => void} [update]
  */
-function __render(device, context, pipeline, timestamp, objects, camera) {
+function __render(device, context, pipeline, timestamp, objects, camera, update) {
+  update?.(timestamp);
   const encoder = device.createCommandEncoder();
   if (
     __depthTexture__ === undefined ||
@@ -62,7 +64,7 @@ function __render(device, context, pipeline, timestamp, objects, camera) {
   pass.end();
   device.queue.submit([encoder.finish()]);
   if (__RENDER__){
-    requestAnimationFrame(ts => __render(device, context, pipeline, ts, objects, camera));
+    requestAnimationFrame(ts => __render(device, context, pipeline, ts, objects, camera, update));
   }else{
     console.log("Render finished.");
   }

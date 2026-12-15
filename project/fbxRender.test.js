@@ -376,7 +376,7 @@ function runFBXBoneLimitTests() {
       nodes: { Definitions: { nodes: { ObjectType: [{
         properties: props(["Model"]), nodes: { PropertyTemplate: [template] }
       }] } } },
-      getModels: () => [unlimited, limited]
+      getModels: () => [unlimited, limited], getAnimations: () => []
     };
     const start = document.getElementById("settings").lastChild;
     createModelControls(fbx, { restPoses: [], bindPoses: [] });
@@ -384,9 +384,12 @@ function runFBXBoneLimitTests() {
     for (let item = start.nextSibling; item; item = item.nextSibling) {
       if (item.tagName === "LABEL") labels.push(item.textContent);
     }
-    if (labels.indexOf("limited X") < 0 ||
-        labels.indexOf("limited X") > labels.indexOf("unlimited X")) {
-      throw new Error("Bones with active limits must appear before bones without limits.");
+    if (!document.getElementById("settings").querySelector("select:last-of-type").disabled) {
+      throw new Error("The animation selector must be disabled when the model has no clips.");
+    }
+    if (labels.indexOf("unlimited X") < 0 ||
+        labels.indexOf("unlimited X") > labels.indexOf("limited X")) {
+      throw new Error("Bones at the same depth must retain their original order regardless of limits.");
     }
     const unbounded = new BoneControll(unlimited, getBoneLimits(unlimited, defaults));
     if (!equal(range(unbounded.rotation[0]), [-180, 180, 0]) ||
@@ -415,6 +418,44 @@ function runFBXBoneLimitTests() {
   return { passed: true };
 }
 
+function runFBXBoneHierarchyTests() {
+  const root = new FBX_model(1n, "root", "LimbNode");
+  const otherRoot = new FBX_model(2n, "other root", "LimbNode");
+  const child = new FBX_model(3n, "child", "LimbNode").setParent(root);
+  const otherChild = new FBX_model(4n, "other child", "LimbNode").setParent(otherRoot);
+  const intermediate = new FBX_model(5n, "intermediate", "Null").setParent(child);
+  const grandchild = new FBX_model(6n, "grandchild", "LimbNode", [
+    ["RotationActive", "", "", "", 1], ["RotationMinX", "", "", "", 1],
+    ["RotationMin", "", "", "", -10, 0, 0]
+  ]).setParent(intermediate);
+  const fbx = {
+    nodes: {},
+    getModels: () => [grandchild, otherChild, otherRoot, child, root, intermediate],
+    getAnimations: () => []
+  };
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  try {
+    createModelControls(fbx, { restPoses: [], bindPoses: [] });
+    const labels = [];
+    for (let item = last ? last.nextSibling : document.getElementById("settings").firstChild;
+      item; item = item.nextSibling) {
+      if (item.tagName === "LABEL" && item.textContent.endsWith(" X") &&
+          !item.textContent.endsWith(" Rot X")) labels.push(item.textContent);
+    }
+    if (!equal(labels, ["other root X", "root X", "other child X", "child X", "grandchild X"])) {
+      throw new Error("Bone controls must follow hierarchy depth, including non-bone ancestors, with stable ties.");
+    }
+  } finally {
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else {
+      document.getElementById("settings")?.remove();
+    }
+  }
+  return { passed: true };
+}
+
 function runFBXBoneSpanTests() {
   const fbx = createFBXModelFixture();
   const bone = fbx.getModels().find(model => model.isBone);
@@ -425,7 +466,7 @@ function runFBXBoneSpanTests() {
     const panel = document.getElementById("settings");
     const span = panel.querySelector('input[aria-label="bone X half-span"]');
     const slider = span.parentElement.previousElementSibling;
-    const drop = Array.from(panel.querySelectorAll("select")).at(-1);
+    const drop = Array.from(panel.querySelectorAll("select")).at(-2);
     const bounds = () => [Number(slider.min), Number(slider.max), Number(slider.value)];
     const changeSpan = value => {
       span.value = value;
@@ -483,6 +524,93 @@ function runFBXBoneSpanTests() {
   return { passed: true };
 }
 
+function runFBXAnimationControlTests() {
+  const fbx = createFBXAnimationFixture();
+  const clip = fbx.getAnimations()[0];
+  clip.layers[1].properties.set("Mute", true);
+  clip.layers[0].channels[0].curves.get("d|X").keyAttributeFlags.fill(4);
+  const bone = fbx.getModels().find(model => model.isBone);
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  const button = document.createElement("button");
+  button.hidden = true;
+  document.body.appendChild(button);
+  let controls;
+  try {
+    controls = createModelControls(fbx, fbx.getDeformations(), undefined, button);
+    const selects = [...document.getElementById("settings").querySelectorAll("select")];
+    const pose = selects.at(-2);
+    const animation = selects.at(-1);
+    const span = document.querySelector('input[aria-label="bone X half-span"]');
+    const slider = span.parentElement.previousElementSibling;
+    if (animation.options.length !== 4 || animation.options[1].textContent !== "walk" ||
+        animation.value !== "None" || !button.hidden) {
+      throw new Error("Animations must be listed after poses, initially inactive.");
+    }
+    animation.value = "0";
+    animation.dispatchEvent(new Event("change"));
+    if (button.hidden || button.textContent !== "Pause" || Number(slider.value) !== 1 ||
+        Math.abs(Number(slider.min) - 0.85) > 1e-8 ||
+        Math.abs(Number(slider.max) - 3.15) > 1e-8) {
+      throw new Error("Selecting a clip must start it and size sliders slightly beyond its key values.");
+    }
+    controls.update(1000);
+    controls.update(1500);
+    if (bone.transform.translation[0] !== 1.5 || Number(slider.value) !== 1.5) {
+      throw new Error("Playback must advance and update sliders from the model.");
+    }
+    controls.update(4000);
+    if (bone.transform.translation[0] !== 1 || Number(slider.value) !== 1) {
+      throw new Error("Playback must loop to the start at the clip duration.");
+    }
+    controls.update(4500);
+    button.click();
+    controls.update(6000);
+    if (button.textContent !== "Resume" || bone.transform.translation[0] !== 1.5) {
+      throw new Error("Pause must stop playback without changing the displayed pose.");
+    }
+    bone.transform.setTranslation(9, 7, 0);
+    controls.update(7000);
+    if (Number(slider.value) !== 9 || Number(slider.max) !== 9) {
+      throw new Error("Sliders must follow external model edits while paused, even outside the clip range.");
+    }
+    button.click();
+    controls.update(8000);
+    controls.update(8500);
+    if (button.textContent !== "Pause" || bone.transform.translation[0] !== 2 ||
+        Number(slider.value) !== 2) {
+      throw new Error("Resume must continue at the paused playback position.");
+    }
+    slider.value = "2.5";
+    slider.dispatchEvent(new Event("input"));
+    controls.update(9000);
+    if (button.textContent !== "Resume" || bone.transform.translation[0] !== 2.5 || pose.value !== "custom") {
+      throw new Error("Editing a bone during playback must pause and preserve the custom pose.");
+    }
+    pose.value = "Original";
+    pose.dispatchEvent(new Event("change"));
+    if (!button.hidden || animation.value !== "None" || bone.transform.translation[0] !== 0 ||
+        Number(slider.value) !== 0 || Number(slider.min) !== -1 || Number(slider.max) !== 1) {
+      throw new Error("Choosing a pose must stop playback and restore normal slider ranges.");
+    }
+    animation.value = "0";
+    animation.dispatchEvent(new Event("change"));
+    controls.dispose();
+    if (!button.hidden || animation.value !== "None") {
+      throw new Error("Disposing model controls must stop playback and hide the pause button.");
+    }
+  } finally {
+    controls?.dispose();
+    button.remove();
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else {
+      document.getElementById("settings")?.remove();
+    }
+  }
+  return { passed: true };
+}
+
 function runFBXSetPoseTests() {
   const field = value => [{ properties: [new FBX_propertyPrimitive("test", value)], nodes: {} }];
   const fbx = createFBXModelFixture();
@@ -517,6 +645,71 @@ function runFBXSetPoseTests() {
   return { passed: true };
 }
 
+function runFBXResolutionTests() {
+  const canvas = document.getElementById("canvas");
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  const originalWidth = canvas.width;
+  const originalHeight = canvas.height;
+  const previousRender = __RENDER__;
+  const previousDepth = __depthTexture__;
+  const textures = [];
+  const device = {
+    createTexture({ size }) {
+      const texture = { width: size[0], height: size[1], destroyed: false,
+        createView: () => ({}), destroy() { this.destroyed = true; } };
+      textures.push(texture);
+      return texture;
+    },
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({ end() {} }), finish: () => ({})
+    }),
+    queue: { submit() {} }
+  };
+  const context = { canvas, getCurrentTexture: () => ({ createView: () => ({}) }) };
+  try {
+    canvas.width = canvas.height = 512;
+    const display = canvas.getBoundingClientRect();
+    const slider = setupResolution(canvas);
+    if (slider.Get() !== 100 || slider.input.nextElementSibling.textContent !== "100%") {
+      throw new Error("Resolution must start at 100% and display its scale.");
+    }
+    __RENDER__ = false;
+    __depthTexture__ = undefined;
+    const render = () => __render(device, context, {}, 0, [], { Get: () => [] });
+    render();
+    for (const [percent, expected] of [[25, 128], [150, 768], [200, 1024], [100, 512]]) {
+      slider.input.value = String(percent);
+      slider.input.dispatchEvent(new Event("input"));
+      const currentDisplay = canvas.getBoundingClientRect();
+      if (canvas.width !== expected || canvas.height !== expected ||
+          currentDisplay.width !== display.width || currentDisplay.height !== display.height ||
+          slider.input.nextElementSibling.textContent !== `${percent}%`) {
+        throw new Error("Resolution scaling must resize the drawing buffer without resizing the displayed canvas.");
+      }
+      render();
+      const texture = textures[textures.length - 1];
+      if (texture.width !== expected || texture.height !== expected ||
+          !textures[textures.length - 2].destroyed) {
+        throw new Error("Rendering after a resolution change must replace the depth texture.");
+      }
+    }
+    render();
+    if (textures.length !== 5) throw new Error("Unchanged resolutions must reuse the depth texture.");
+  } finally {
+    canvas.width = originalWidth;
+    canvas.height = originalHeight;
+    __RENDER__ = previousRender;
+    __depthTexture__ = previousDepth;
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else {
+      document.getElementById("settings")?.remove();
+    }
+  }
+  return { passed: true };
+}
+
 function runFBXRenderUniformTest() {
   const cameraMvp = new Float32Array(16).fill(2);
   const buffer = {};
@@ -534,12 +727,16 @@ function runFBXRenderUniformTest() {
       if (writes.length !== 1) throw new Error("Camera matrix must be uploaded before drawing.");
     }
   };
+  let updated = false;
   const previousRender = __RENDER__;
   const previousDepth = __depthTexture__;
   __RENDER__ = false;
   __depthTexture__ = undefined;
   try {
-    __render(device, context, {}, 0, [drawable], { Get: () => cameraMvp });
+    __render(device, context, {}, 17, [drawable], { Get: () => {
+      if (!updated) throw new Error("Animation updates must run before rendering.");
+      return cameraMvp;
+    } }, timestamp => { updated = timestamp === 17; });
   } finally {
     __RENDER__ = previousRender;
     __depthTexture__ = previousDepth;

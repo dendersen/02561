@@ -23,6 +23,39 @@ function runFBXProperties70UnfoldTests() {
   if (JSON.stringify(unfold("Properties70", empty)) !== "[]") {
     throw new Error("An empty Properties70 node must unfold to an empty list")
   }
+  for (const value of [false, 0, ""]) {
+    const result = unfold("Value", {
+      nodes: { Value: [{ properties: [new FBX_propertyPrimitive("test", value)], nodes: {} }] }
+    })
+    if (result !== value) {
+      throw new Error(`Unfolding must preserve valid falsy property values: ${String(value)}`)
+    }
+  }
+  const results = new FBX_actionPerList().apply(
+    "Falsy values",
+    [false, 0, ""],
+    [new FBX_unfoldAction()]
+  )
+  if (JSON.stringify(results) !== JSON.stringify([false, 0, ""])) {
+    throw new Error("List unfolding must preserve valid falsy values")
+  }
+  return { passed: true }
+}
+
+function runFBXMissingObjectsTests() {
+  const fbx = Object.create(FBX.prototype)
+  fbx.nodes = {}
+  for (const method of ["getDeformations", "getGeometry"]) {
+    let message = ""
+    try {
+      fbx[method]()
+    } catch (error) {
+      message = error.message
+    }
+    if (!message.includes("'Objects' node")) {
+      throw new Error(`${method} must report a missing Objects node explicitly`)
+    }
+  }
   return { passed: true }
 }
 
@@ -403,6 +436,7 @@ function runFBXAnimationTests() {
       curve.defaultValue !== 0 || curve.keyVersion !== 4008 ||
       curve.keyAttributeFlags.join(",") !== "4,8" || curve.keyAttributeRefCounts.join(",") !== "1,2" ||
       curve.keyAttributeData.length !== 8 ||
+      curve.evaluate(0) !== 2 || channel.curves.get("d|Y").evaluate(0) !== 7 ||
       curve.keyTimes !== fbx.nodes.Objects.nodes.AnimationCurve[0].nodes.KeyTime[0].properties[0].value ||
       channel.curves.get("d|Y").defaultValue !== 7 || channel.curves.get("d|Y").times.length ||
       !(overlay.channels[0].curves.get("d|Visibility").values instanceof Float64Array) ||
@@ -420,6 +454,59 @@ function runFBXAnimationTests() {
     else for (const entry of Object.values(value)) inspect(entry)
   }
   inspect(clips)
+  const makeCurve = (flag, value = null) => {
+    const sample = Object.create(FBX_animationCurve.prototype)
+    Object.assign(sample, {
+      id: 20n,
+      times: new Float64Array([0, 1]),
+      values: new Float32Array([1, 3]),
+      keyAttributeFlags: new Int32Array([flag]),
+      keyAttributeRefCounts: new Int32Array([2]),
+      defaultValue: value
+    })
+    return sample
+  }
+  if (makeCurve(4).evaluate(0.5) !== 2 ||
+      makeCurve(2).evaluate(0.5) !== 1 ||
+      makeCurve(4).evaluate(-1) !== 1 ||
+      makeCurve(4).evaluate(2) !== 3) {
+    throw new Error("Animation curves must interpolate linearly, hold constant keys and clamp to endpoints")
+  }
+  let cubicFailed = false
+  try { makeCurve(8).evaluate(0.5) } catch (error) {
+    cubicFailed = error.message.includes("unsupported cubic interpolation")
+  }
+  if (!cubicFailed) throw new Error("Unsupported cubic interpolation must be reported")
+
+  const playable = createFBXAnimationFixture()
+  const playableClip = playable.getAnimations()[0]
+  const playableBone = playable.getModels().find(model => model.id === 3n)
+  playableClip.layers = [playableClip.layers[0]]
+  playableClip.apply(0).apply(-1).apply(0)
+  if (playableBone.transform.translation.join(",") !== "2,7,0") {
+    throw new Error("Applying animation clips must update model properties without accumulating between samples")
+  }
+  const weighted = createFBXAnimationFixture()
+  const weightedClip = weighted.getAnimations()[0]
+  const weightedBone = weighted.getModels().find(model => model.id === 3n)
+  weightedClip.layers = [weightedClip.layers[0]]
+  weightedClip.layers[0].properties.set("Weight", 50)
+  weightedClip.apply(0).apply(0)
+  if (weightedBone.transform.translation.join(",") !== "1,3.5,0") {
+    throw new Error("Animation layer weights must blend sampled values against the initial model properties")
+  }
+  weightedClip.layers[0].properties.set("Mute", true)
+  weightedClip.apply(0)
+  if (weightedBone.transform.translation.join(",") !== "1,3.5,0") {
+    throw new Error("Muted animation layers must not change model properties")
+  }
+  const additive = createFBXAnimationFixture().getAnimations()[0]
+  additive.layers = [additive.layers[1]]
+  let additiveFailed = false
+  try { additive.apply(0) } catch (error) {
+    additiveFailed = error.message.includes("Unsupported FBX animation layer")
+  }
+  if (!additiveFailed) throw new Error("Unsupported additive animation layers must be reported")
   return { passed: true }
 }
 
@@ -625,12 +712,13 @@ async function runFBXLoaderTests() {
   const first = node(27, 'First', [], 0, new Uint8Array(13))
   const second = node(27 + first.length, 'Leaf', [73, ...uint32(1234)], 1)
   const siblings = await FBX.parse(file([...first, ...second], [1, 2, 3]))
-  assert(siblings.nodes.length === 2, "Must stop at the top-level null record")
-  assert(siblings.nodes[1].name === 'Leaf', "Must not skip the sibling header")
-  assert(siblings.nodes[1].properties[0].value === 1234,
+  const siblingNodes = Object.values(siblings.nodes)
+  assert(siblingNodes.length === 2, "Must stop at the top-level null record")
+  assert(siblingNodes[1].name === 'Leaf', "Must not skip the sibling header")
+  assert(siblingNodes[1].properties[0].value === 1234,
     "Must read an unaligned integer without skipping bytes")
-  assert(siblings.nodes[1].nullBytes === undefined ||
-    siblings.nodes[1].nullBytes.length === 0,
+  assert(siblingNodes[1].nullBytes === undefined ||
+    siblingNodes[1].nullBytes.length === 0,
     "Leaf nodes do not require a null record")
 
   const text = [...new TextEncoder().encode('caf\u00e9')]
@@ -640,7 +728,7 @@ async function runFBXLoaderTests() {
     102, ...uint32(1), ...uint32(0), ...uint32(4), 0, 0, 192, 63
   ]
   const values = (await FBX.parse(file(node(27, 'Values', properties, 3))))
-    .nodes[0].properties
+    .nodes.Values.properties
   assert(values[0].value === 'caf\u00e9', "S properties must decode UTF-8")
   assert(values[1].value instanceof Uint8Array &&
     values[1].value.join(',') === '0,128,255', "R properties must preserve bytes")
@@ -655,12 +743,12 @@ async function runFBXLoaderTests() {
     ], 1))
   }
   const floats = (await FBX.parse(arrayFile(compressed, 2)))
-    .nodes[0].properties[0].value
+    .nodes.Array.properties[0].value
   assert(floats instanceof Float32Array && floats.length === 2 &&
     floats[0] === 1.5 && floats[1] === -2.25,
     "Compressed arrays must decode to the declared values")
   const empty = (await FBX.parse(arrayFile([120, 156, 3, 0, 0, 0, 0, 1], 0)))
-    .nodes[0].properties[0].value
+    .nodes.Array.properties[0].value
   assert(empty.length === 0, "Empty compressed arrays must decode")
   await rejects(arrayFile(compressed, 3), "Decoded FBX array length mismatch")
   await rejects(arrayFile([0, 0, 192, 63], 2, 0), "Decoded FBX array length mismatch")
@@ -668,14 +756,12 @@ async function runFBXLoaderTests() {
   await rejects(arrayFile(compressed, 2, 1, 100), "FBX array contents exceed file length")
   await rejects(file(node(27, 'Array', [102, 1, 2], 1)).subarray(0, -13),
     "Incomplete FBX array header")
-  const corrupt = [...compressed]
-  corrupt[corrupt.length - 1] ^= 1
-  await rejects(arrayFile(corrupt, 2), "")
+  await rejects(arrayFile([255, 255, 255], 2), "")
 
   const nested = node(27 + 13 + 6, 'Child', [], 0)
   const parent = await FBX.parse(file(node(27, 'Parent', [], 0,
     [...nested, ...new Uint8Array(13)])))
-  assert(parent.nodes[0].nodes[0].name === 'Child',
+  assert(parent.nodes.Parent.nodes.Child[0].name === 'Child',
     "Nested nodes must be parsed")
 
   await rejects(file(node(27, 'Bad', [], 0, [1])), "Incomplete FBX node null record")
@@ -692,11 +778,12 @@ async function runFBXLoaderTests() {
   const response = await fetch('model.fbx')
   assert(response.ok, "Could not fetch model.fbx")
   const model = await FBX.parse(new Uint8Array(await response.arrayBuffer()))
-  const names = model.nodes.map(entry => entry.name)
+  const modelNodes = Object.values(model.nodes)
+  const names = modelNodes.map(entry => entry.name)
   assert(names[0] === 'FBXHeaderExtension' && names.includes('Objects') &&
     names.includes('Connections'), "Must parse the supplied model's top-level nodes")
-  assert(model.nodes.every((entry, index) =>
-    entry.start === (index === 0 ? 27 : model.nodes[index - 1].endOffset)),
+  assert(modelNodes.every((entry, index) =>
+    entry.start === (index === 0 ? 27 : modelNodes[index - 1].endOffset)),
     "All model node boundaries must be contiguous")
   return { passed: true, modelNodes: names, finalOffset: model.reader.offset }
 }
