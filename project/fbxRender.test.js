@@ -150,6 +150,60 @@ function runFBXMeshUVTests() {
   return { passed: true };
 }
 
+async function runFBXOverlayTextureTests() {
+  const png = async (width, colors) => {
+    const canvas = new OffscreenCanvas(width, 1);
+    const context = canvas.getContext("2d");
+    colors.forEach((color, x) => { context.fillStyle = color; context.fillRect(x, 0, 1, 1); });
+    return new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer());
+  };
+  const skin = { id: 10n, name: "skin", content: await png(2, ["#ff0000", "#0000ff"]) };
+  const mask = { id: 11n, name: "mask", content: await png(1, ["#000000"]) };
+  const material = (id, extra) => ({ id, name: `m${id}`, properties: { revision: 0 }, properties70: [], diffuseTexture: skin, ...extra });
+  const model = (id, vertices, uv, mat) => ({
+    id, name: `model${id}`, parent: null, properties: { revision: 0 }, properties70: [], materials: [mat],
+    skins: [], isBone: false, unitScale: 1, isVisible: () => true,
+    getWorldMatrix: () => mat4(),
+    geometries: [{
+      vertices: new Float64Array(vertices), polygonIndices: new Int32Array([0, 1, -3]), skins: [],
+      materialLayers: [{ mapping: "AllSame", reference: "IndexToDirect", materials: new Int32Array([0]) }],
+      uvLayers: [{ name: "UVTex", mapping: "ByControlPoint", reference: "Direct", uv: new Float64Array(uv) }]
+    }]
+  });
+  // The body maps the red texel at x = 0 and the blue texel at x = 1; the fur card tiles past u = 1.
+  const body = model(1n, [0, 0, 0, 1, 0, 0, 1, 1, 0], [0.25, 0.5, 0.75, 0.5, 0.75, 0.5], material(2n));
+  const fur = model(3n, [1, 0, 0.1, 1.1, 0, 0.1, 1, 0.2, 0.1], [0, 0, 2, 0, 0, 1], material(4n, { transparencyTexture: mask }));
+  const device = {
+    createBuffer: descriptor => ({ size: descriptor.size, destroy() {} }),
+    createTexture: () => ({ createView: () => ({}), destroy() {} }),
+    createSampler: () => ({}), createBindGroup: () => ({}),
+    createShaderModule: () => ({}), createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createCommandEncoder: () => ({ finish: () => ({}) }),
+    queue: { writeTexture() {}, writeBuffer() {}, copyExternalImageToTexture() {}, submit() {} }
+  };
+  const pass = { setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, draw() {} };
+  const previousTexture = DefaultTextureGroup;
+  DefaultTextureGroup = undefined;
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const drawable = new FBX_3D(device, { getBindGroupLayout: () => ({}) }, { getModels: () => [body, fur] });
+    const blue = color => color[0] < 0.1 && color[1] < 0.1 && color[2] > 0.9;
+    for (let i = 0; i < 50 && !drawable.colors.slice(3).every(blue); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      drawable.drawTo(pass, {});
+    }
+    if (!drawable.colors.slice(3).every(blue)) {
+      throw new Error("Tiling masked cards must take the diffuse color of the nearest surface using that image.");
+    }
+    drawable.destroy();
+  } finally {
+    console.warn = warn;
+    DefaultTextureGroup = previousTexture;
+  }
+  return { passed: true };
+}
+
 function runFBXModelRenderTests() {
   const fbx = createFBXModelFixture();
   const models = fbx.getModels();
