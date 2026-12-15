@@ -240,38 +240,176 @@ async function setupCamera(){
   return camera;
 }
 
+/**
+ * Read enabled per-axis FBX transform limits, including model template defaults.
+ * @param {FBX_model} bone
+ * @param {FBX_properties} defaults
+ */
+function getBoneLimits(bone, defaults) {
+  const get = name => bone.properties.get(name, defaults.get(name));
+  const read = type => {
+    const active = get(`${type}Active`);
+    const minimum = get(`${type}Min`);
+    const maximum = get(`${type}Max`);
+    return Array.from("XYZ", (axis, index) => {
+      const readBound = (enabled, values, name) => {
+        if (!active || !enabled) return null;
+        if (!Array.isArray(values) || values.length !== 3 || !values.every(Number.isFinite)) {
+          throw new Error(`Invalid ${type}${name} limit on bone ${bone.name}.`);
+        }
+        return values[index];
+      };
+      const min = readBound(get(`${type}Min${axis}`), minimum, "Min");
+      const max = readBound(get(`${type}Max${axis}`), maximum, "Max");
+      if (min !== null && max !== null && min > max) {
+        throw new Error(`Invalid ${type} limits on bone ${bone.name}, axis ${axis}.`);
+      }
+      return { min, max };
+    });
+  };
+  return { translation: read("Translation"), rotation: read("Rotation") };
+}
+
+/** Edit a bone's absolute local translation (FBX units) and Euler rotation (degrees). */
 class BoneControll{
-  constructor(name){
-    this.name = name;
-    this.slider_tx = new Slider(0, 2, 0.5, 1, true, `${name} X`);
-    this.slider_ty = new Slider(0, 2, 0.5, 1, true, `${name} Y`);
-    this.slider_tz = new Slider(0, 2, 0.5, 1, true, `${name} Z`);
-    this.slider_rx = new Slider(0, 2, 0.5, 1, true, `${name} Rot X`);
-    this.slider_ry = new Slider(0, 2, 0.5, 1, true, `${name} Rot Y`);
-    this.slider_rz = new Slider(0, 2, 0.5, 1, true, `${name} Rot Z`);
+  /** @param {FBX_model} bone @param {ReturnType<typeof getBoneLimits>} [limits] */
+  constructor(bone, limits = getBoneLimits(bone, new FBX_properties())){
+    this.bone = bone;
+    this.limits = limits;
+    const sliders = label => Array.from("XYZ", axis =>
+      new Slider(-1, 1, 0, "any", true, `${bone.name} ${label}${axis}`));
+    this.translation = sliders("");
+    this.rotation = sliders("Rot ");
+    this.setSliders();
   }
-  /**
-   * 
-   * @param {FBXBoneTransform} bone 
-   */
-  setSliders(bone){
-    this.slider_tx.value = bone.translation.x;
-    this.slider_ty.value = bone.translation.y;
-    this.slider_tz.value = bone.translation.z;
-    this.slider_rx.value = bone.rotation.x;
-    this.slider_ry.value = bone.rotation.y;
-    this.slider_rz.value = bone.rotation.z;
+  setSliders(){
+    const sync = (sliders, values, limits) => sliders.forEach((slider, axis) => {
+      const value = values[axis];
+      const { min, max } = limits[axis];
+      slider.input.min = Math.min(value, min ?? Math.min(value - 1, max ?? value - 1));
+      slider.input.max = Math.max(value, max ?? Math.max(value + 1, min ?? value + 1));
+      slider.input.value = value;
+      slider.updated = false;
+    });
+    sync(this.translation, this.bone.transform.translation, this.limits.translation);
+    sync(this.rotation, this.bone.transform.rotation, this.limits.rotation);
+  }
+  /** @returns {boolean} whether the bone was changed */
+  updateBone(){
+    const transform = this.bone.transform;
+    let edited = false;
+    const apply = (sliders, values, set) => {
+      let changed = false;
+      sliders.forEach((slider, axis) => {
+        if (!slider.hasUpdate()) return;
+        const value = slider.Get();
+        if (value !== values[axis]) {
+          values[axis] = value;
+          changed = true;
+        }
+        slider.updated = false;
+      });
+      if (changed) set(values);
+      edited ||= changed;
+    };
+    apply(this.translation, transform.translation, values => transform.setTranslation(values));
+    apply(this.rotation, transform.rotation, values => transform.setRotation(values));
+    return edited;
   }
 }
+
+/** Models served next to index.html; the first one is shown at start. */
+const MODEL_FILES = ["Wolf.fbx", "Wolf_fbx.fbx", "Wolf_UDK_2.fbx", "model.fbx"];
+/** Model dropdown value that opens the file picker instead of selecting a model. */
+const UPLOAD_MODEL = "upload";
 
 async function main() {
   const { device, context, pipeline } = await setup();
   const camera = await setupCamera();
-  const fbx = await loadFBX("Wolf.fbx");
   const objects = [];
-  objects.push(new FBX_3D(device, pipeline, fbx));
   StartRender(device, context, pipeline, objects, camera);
-  const deformers = fbx.getDeformations();
+
+  const modelDrop = new DropDown([...MODEL_FILES, UPLOAD_MODEL], MODEL_FILES[0], "select model");
+  const uploadOption = modelDrop.input.querySelector(`option[value="${UPLOAD_MODEL}"]`);
+  uploadOption.textContent = "upload...";
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.accept = ".fbx";
+  picker.hidden = true;
+  document.body.appendChild(picker);
+  // Everything added to #settings after this point belongs to the shown model.
+  const settings = document.getElementById("settings");
+  const modelControlsStart = settings.lastChild;
+  /** @type {Map<string, File>} */
+  const uploads = new Map();
+  let uploadCount = 0;
+  let shown = MODEL_FILES[0];
+  let request = 0;
+
+  /** @param {string} value @param {() => Promise<FBX | undefined>} load */
+  const showModel = async (value, load) => {
+    const id = ++request;
+    try {
+      const fbx = await load();
+      if (!fbx) throw new Error("The file could not be fetched.");
+      const deformers = fbx.getDeformations();
+      const drawable = new FBX_3D(device, pipeline, fbx);
+      // A newer selection finished first; drop this one.
+      if (id !== request) return;
+      while (settings.lastChild !== modelControlsStart) settings.lastChild.remove();
+      for (const old of objects.splice(0, objects.length, drawable)) {
+        for (const name of ["positionBuffer", "colorBuffer", "texcoordBuffer"]) old[name]?.destroy();
+      }
+      createModelControls(fbx, deformers);
+      shown = value;
+      modelDrop.input.value = value;
+    } catch (error) {
+      if (id !== request) return;
+      console.error(error);
+      const label = [...modelDrop.input.options].find(option => option.value === value)?.textContent ?? value;
+      modelDrop.input.value = shown;
+      alert(`Could not load model "${label}": ${error.message}`);
+    }
+  };
+
+  modelDrop.input.addEventListener("change", () => {
+    modelDrop.updated = false;
+    const value = modelDrop.Get();
+    if (value === UPLOAD_MODEL) {
+      // "upload..." is an action, not a model; keep the shown model selected until a file loads.
+      modelDrop.input.value = shown;
+      picker.value = "";
+      picker.click();
+    } else if (uploads.has(value)) {
+      showModel(value, async () => FBX.parse(new Uint8Array(await uploads.get(value).arrayBuffer())));
+    } else {
+      showModel(value, () => loadFBX(value));
+    }
+  });
+  picker.addEventListener("change", async () => {
+    const file = picker.files?.[0];
+    if (!file) return;
+    const value = `${UPLOAD_MODEL}:${++uploadCount}:${file.name}`;
+    uploads.set(value, file);
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = `${file.name} (uploaded)`;
+    modelDrop.input.insertBefore(option, uploadOption);
+    await showModel(value, async () => FBX.parse(new Uint8Array(await file.arrayBuffer())));
+    if (shown !== value) {
+      option.remove();
+      uploads.delete(value);
+    }
+  });
+  await showModel(shown, () => loadFBX(shown));
+}
+
+/**
+ * Add the pose dropdown and bone sliders for one model to #settings.
+ * @param {FBX} fbx
+ * @param {FBXDeformations} deformers
+ */
+function createModelControls(fbx, deformers) {
   let poses = deformers.restPoses;
   if (!poses || poses.length === 0) {
     console.warn("No rest poses found in the FBX model.");
@@ -279,19 +417,29 @@ async function main() {
   }
   new DocItem(document.createElement("br"))
   const poseNames = poses.map(pose => pose.name);
-  const poseMap = new Map()
-  for (const pose of poses) {
-    poseMap.set(pose.name, pose);
+  const drop = new DropDown([...poseNames, CUSTOM_POSE],poseNames[0] ?? CUSTOM_POSE,"select pose");
+  // Nothing has been customized yet; boneUpdate enables it after the first slider edit.
+  drop.input.querySelector(`option[value="${CUSTOM_POSE}"]`).disabled = true;
+  const modelDefinition = fbx.nodes.Definitions?.nodes.ObjectType?.find(node =>
+    node.properties[0]?.value === "Model");
+  const template = modelDefinition?.nodes.PropertyTemplate?.find(node =>
+    node.properties[0]?.value === "FbxNode");
+  const defaults = new FBX_properties(template?.nodes.Properties70 ? unfold("Properties70", template) : []);
+  const bones = fbx.getModels().filter(model => model.isBone).map(bone => {
+    const limits = getBoneLimits(bone, defaults);
+    const hasLimits = [...limits.translation, ...limits.rotation].some(limit =>
+      limit.min !== null || limit.max !== null);
+    return { bone, limits, hasLimits };
+  });
+  bones.sort((a, b) => Number(b.hasLimits) - Number(a.hasLimits));
+  const controllers = bones.map(({ bone, limits }) => new BoneControll(bone, limits));
+  for (const controller of controllers) {
+    const update = () => boneUpdate([controller], drop, fbx);
+    for (const slider of [...controller.translation, ...controller.rotation]) {
+      slider.input.addEventListener("input", update);
+    }
   }
-  let drop = new DropDown(poseNames,poseNames[0],"select pose");
-  let scrolls = []
-  let bones = fbx.getBoneTransforms();
-  for (let i = 0; i < bones.length; i++) {
-    let bone = bones[i];
-    let boneController = new BoneControll(bone.name);
-    boneController.setSliders(bone);
-    scrolls.push(boneController);
-  }
+  drop.input.addEventListener("change", () => boneUpdate(controllers, drop, fbx));
 }
 
 /**
@@ -301,20 +449,59 @@ async function main() {
  * @param {FBX} fbx 
  */
 function boneUpdate(controllers, dropDown, fbx) {
-  const bones = fbx.getBoneTransforms();
-  if (dropDown.hasUpdate()){
-    for (let i = 0; i < controllers.length; i++) {
-      const controller = controllers[i];
-      const bone = bones.find(b => b.name === controller.name);
-      if (bone) {
-        controller.setSliders(bone);
+  if (dropDown.hasUpdate()) {
+    const pose = dropDown.Get();
+    if (pose === CUSTOM_POSE) {
+      for (const [bone, { translation, rotation }] of customPoses.get(fbx) ?? []) {
+        bone.transform.setTranslation(translation).setRotation(rotation);
       }
+    } else {
+      setPose(fbx, pose);
     }
-  }else{
-    
+    for (const controller of controllers) controller.setSliders();
+    dropDown.updated = false;
+  } else {
+    const edited = controllers.map(controller => controller.updateBone()).some(Boolean);
+    if (!edited) return;
+    // Remember every bone, so switching to a pose and back to "custom" restores this edit.
+    customPoses.set(fbx, new Map(fbx.getModels().filter(model => model.isBone).map(bone =>
+      [bone, { translation: bone.transform.translation.slice(), rotation: bone.transform.rotation.slice() }])));
+    const option = dropDown.input.querySelector(`option[value="${CUSTOM_POSE}"]`);
+    if (option) option.disabled = false;
+    dropDown.input.value = CUSTOM_POSE;
   }
 }
 
+/** Dropdown value for slider-edited bones; real pose values always carry FBX's "\0\x01Pose" suffix. */
+const CUSTOM_POSE = "custom";
+/** @type {WeakMap<FBX, Map<FBX_model, {translation: number[], rotation: number[]}>>} */
+const customPoses = new WeakMap();
+
+/**
+ * Move every bone stored in the named pose to that pose. Bones the pose omits keep
+ * their current local transforms. Rest poses win over equally named bind poses,
+ * matching the dropdown built in main().
+ * @param {FBX} fbx
+ * @param {string} newPose Pose name, optionally with FBX's "\0\x01Pose" suffix.
+ */
+function setPose(fbx, newPose){
+  const name = newPose.split("\0")[0];
+  const bones = fbx.getModels().filter(model => model.isBone);
+  const find = key => bones.flatMap(bone => bone[key]).find(pose => pose.name === name);
+  const pose = find("restPoses") ?? find("bindPoses");
+  if (!pose) throw new Error(`FBX pose ${name} does not exist.`);
+  const depth = model => model.parent ? depth(model.parent) + 1 : 0;
+  const matrix = flat => transpose(mat4(...flat));
+  // Parents first, so global pose matrices are made local against the already-posed parent.
+  for (const bone of bones.sort((first, second) => depth(first) - depth(second))) {
+    const flat = pose.getMatrix(bone);
+    if (!flat) continue;
+    const isLocal = pose instanceof FBX_restPose && pose.isLocal(bone);
+    const local = isLocal || !bone.parent ? matrix(flat)
+      : mult(inverse(bone.parent.getWorldMatrix()), matrix(flat));
+    bone.transform.setMatrix(local);
+  }
+}
 
 /**
  * @param {GPUDevice} device 

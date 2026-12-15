@@ -10,11 +10,42 @@
     <script src="byteReader.js"></script>
     <script src="setup.js"></script>
     <script src="render.js"></script>
+    <style>
+      #workspace {
+        display: grid;
+        grid-template-columns: minmax(240px, 1fr) 512px;
+        align-items: start;
+        gap: 16px;
+      }
+      #canvas-column {
+        position: sticky;
+        top: 0;
+        align-self: start;
+        text-align: right;
+      }
+      #settings {
+        text-align: left;
+      }
+      @media (max-width: 820px) {
+        #workspace {
+          grid-template-columns: 1fr;
+        }
+        #canvas-column {
+          position: static;
+          text-align: right;
+        }
+      }
+    </style>
   </head>
   <body>
     <h1>Project</h1>
-    <canvas id="canvas" width="512" height="512">
-      Please use a browser that supports HTML5 canvas.
-    </canvas>
+    <div id="workspace">
+      <div id="settings"></div>
+      <div id="canvas-column">
+        <canvas id="canvas" width="512" height="512">
+          Please use a browser that supports HTML5 canvas.
+        </canvas>
+      </div>
+    </div>
   </body>
 </html>

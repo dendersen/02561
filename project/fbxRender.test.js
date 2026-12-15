@@ -1,4 +1,5 @@
-// Load after objects.js and render.js, then call these test functions.
+// AI made test scripts
+// Load on project/index.html after fbxLoader.test.js, then call these test functions.
 function runFBXMeshTests() {
   const group = {
     vertices: new Float64Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]),
@@ -161,9 +162,106 @@ function runFBXModelRenderTests() {
     if (pass.count !== 3 || Math.abs(drawable.vertexes[0][0]) > 1e-8) {
       throw new Error("Visibility and reparenting edits must update rendering.");
     }
+    const rest = drawable.vertexes;
+    const bone = root.find("bone");
+    const skin = mesh.skins[0];
+    skin.clusters.push({ ...skin.clusters[0], bone: root, weights: new Float64Array([3]) });
+    bone.transform.setTranslation(4, 0, 0).setRotation(0, 0, 90);
+    drawable.drawTo(pass, pipeline);
+    // Point 0 rotates around the bone's parent at (20, 0), with one quarter influence.
+    if (Math.abs(drawable.vertexes[0][0] - 0.01) > 1e-8 ||
+        Math.abs(drawable.vertexes[0][1] - 0.1) > 1e-8 ||
+        !equal(drawable.vertexes[1], rest[1]) || !equal(drawable.vertexes[2], rest[2])) {
+      throw new Error("Bone edits must blend weighted control points without moving unweighted ones.");
+    }
   } finally {
     DefaultTextureGroup = previousTexture;
   }
+  return { passed: true };
+}
+
+function runFBXBoneSliderTests() {
+  const fbx = createFBXModelFixture();
+  const bone = fbx.getModels().find(model => model.isBone);
+  bone.transform.setTranslation(-3.25, 4, 1).setRotation(120, -30, 45);
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  try {
+    const controller = new BoneControll(bone);
+    const drop = new DropDown(["bind", "custom"], "bind");
+    const customOption = drop.input.options[1];
+    customOption.disabled = true;
+    const sliders = [...controller.translation, ...controller.rotation];
+    if (!equal(sliders.map(slider => slider.Get()), [-3.25, 4, 1, 120, -30, 45])) {
+      throw new Error("Bone sliders must start at the actual local transform without clamping.");
+    }
+    const values = [-3.5, 4.125, 0.75, 75.5, -12, 52.25];
+    sliders.forEach((slider, axis) => {
+      slider.input.value = values[axis];
+      slider.input.dispatchEvent(new Event("input"));
+    });
+    boneUpdate([controller], drop, fbx);
+    const { translation, rotation } = fbx.getBoneTransforms()[0];
+    if (!equal([...translation, ...rotation], values)) {
+      throw new Error("Translation and rotation sliders must edit the live FBX bone.");
+    }
+    const revision = bone.properties.revision;
+    boneUpdate([controller], drop, fbx);
+    if (bone.properties.revision !== revision) throw new Error("Idle sliders must not dirty geometry.");
+    if (drop.input.value !== "custom" || customOption.disabled) {
+      throw new Error("Editing a slider must select and enable the custom pose.");
+    }
+    const choose = value => {
+      drop.input.value = value;
+      drop.input.dispatchEvent(new Event("change"));
+      boneUpdate([controller], drop, fbx);
+    };
+    choose("bind");
+    if (equal(controller.translation.map(slider => slider.Get()), values.slice(0, 3))) {
+      throw new Error("Selecting a pose must replace the custom transform.");
+    }
+    choose("custom");
+    const restored = fbx.getBoneTransforms()[0];
+    if (!equal([...restored.translation, ...restored.rotation], values) ||
+        !equal(sliders.map(slider => slider.Get()), values)) {
+      throw new Error("Selecting custom must restore the last slider-edited pose.");
+    }
+  } finally {
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else {
+      document.getElementById("settings")?.remove();
+    }
+  }
+  return { passed: true };
+}
+
+function runFBXSetPoseTests() {
+  const field = value => [{ properties: [new FBX_propertyPrimitive("test", value)], nodes: {} }];
+  const fbx = createFBXModelFixture();
+  const local = transpose(mult(translate(1, 2, 3), rotate(30, [0, 0, 1]))).flat();
+  fbx.nodes.Objects.nodes.Pose.push({
+    properties: [9n, "rest\0\x01Pose", "RestPose"].map(value => new FBX_propertyPrimitive("test", value)),
+    nodes: { PoseNode: [{ properties: [], nodes: {
+      Node: field(3n), Matrix: field(new Float64Array(local)), Local: field(1)
+    } }] }
+  });
+  const bone = fbx.getModels().find(model => model.isBone);
+  bone.transform.setTranslation(5, 5, 5).setRotation(10, 20, 30);
+  const near = (actual, expected) => actual.flat().every((value, i) =>
+    Math.abs(value - expected.flat()[i]) < 1e-9);
+  setPose(fbx, "bind\0\x01Pose");
+  if (!near([...bone.transform.translation, ...bone.transform.rotation], [-10, 0, 0, 0, 0, 0]) ||
+      !near(bone.getWorldMatrix(), mat4())) {
+    throw new Error("Global bind-pose matrices must be made local to the bone's parent.");
+  }
+  setPose(fbx, "rest");
+  if (!near([...bone.transform.translation, ...bone.transform.rotation], [1, 2, 3, 0, 0, 30])) {
+    throw new Error("Local rest-pose matrices must become the bone's local transform.");
+  }
+  let failed = false;
+  try { setPose(fbx, "missing"); } catch { failed = true; }
+  if (!failed) throw new Error("Unknown poses must be rejected.");
   return { passed: true };
 }
 

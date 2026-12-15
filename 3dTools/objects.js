@@ -526,14 +526,14 @@ function triangulate(faces) {
 }
 
 class FBX_3D_mesh{
-  constructor(vertexGroup, model, unitScale = 1) {
+  constructor(vertexGroup, model, unitScale = 1, clusters = []) {
     this.vertexes = vertexGroup["vertices"];
     this.polygons = vertexGroup.polygonIndices || vertexGroup["polygonvertexindex"];
     const layers = this.#readLayers(vertexGroup, model);
     this.properties = vertexGroup.properties || vertexGroup["properties70"];
     this.modelProps = model.properties70;
     const transform = this.#createTransform(model);
-    const vertices = this.#createVertices(transform, unitScale);
+    const vertices = this.#createVertices(transform, unitScale, clusters);
     const mesh = this.#createFaces(vertices, model, layers);
     this.vertex = mesh.vertex;
     this.colors = mesh.colors;
@@ -584,16 +584,32 @@ class FBX_3D_mesh{
           mult(rotate(rx, vec3(1, 0, 0)), scalem(this.modelScale))))
     );
   }
-  #createVertices(transform, unitScale) {
-    const vertex = []
+  #createVertices(transform, unitScale, clusters) {
     if (this.vertexes.length % 3 !== 0) {
       throw new Error("FBX vertex coordinates must be grouped in triples.");
     }
+    const points = [];
     for (let i = 0; i < this.vertexes.length; i += 3) {
-      const point = mult(transform, vec4(this.vertexes[i], this.vertexes[i + 1], this.vertexes[i + 2], 1));
-      vertex.push(vec4(point[0] * unitScale, point[1] * unitScale, point[2] * unitScale, 1));
+      points.push(vec4(this.vertexes[i], this.vertexes[i + 1], this.vertexes[i + 2], 1));
     }
-    return vertex;
+    // Skin control points before polygon corners split them for materials or colors.
+    const weighted = [];
+    for (const { indices, weights, matrix } of clusters) {
+      for (let i = 0; i < indices.length; i++) {
+        const index = indices[i], weight = weights[i];
+        if (weight === 0) continue;
+        const point = mult(matrix, points[index]);
+        const sum = weighted[index] ??= [0, 0, 0, 0];
+        for (let axis = 0; axis < 3; axis++) sum[axis] += weight * point[axis];
+        sum[3] += weight;
+      }
+    }
+    return points.map((point, index) => {
+      const sum = weighted[index];
+      const [x, y, z] = sum ?? mult(transform, point);
+      const scale = sum ? unitScale / sum[3] : unitScale;
+      return vec4(x * scale, y * scale, z * scale, 1);
+    });
   }
   #readMaterialColor(material) {
     if (material instanceof FBX_material) {
@@ -717,6 +733,7 @@ class FBX_3D_mesh{
 
 class FBX_3D extends any3D {
   #modelVersion;
+  #bindLocals = new Map();
   /**
    * @param {GPUDevice} device 
    * @param {GPURenderPipeline} pipeline 
@@ -725,6 +742,25 @@ class FBX_3D extends any3D {
   constructor(device, pipeline, fbx) {
     super(device, pipeline, [], [], []);
     this.models = fbx.getModels();
+    const matrix = flat => transpose(mat4(...flat));
+    const links = new Map();
+    for (const model of this.models) {
+      for (const skin of model.skins) {
+        for (const cluster of skin.clusters) links.set(cluster.bone, cluster.transformLink);
+      }
+    }
+    for (const bone of this.models.filter(model => model.isBone)) {
+      const pose = bone.bindPoses.find(p => !bone.parent || p.getMatrix(bone.parent));
+      const bind = links.get(bone) ?? pose?.getMatrix(bone);
+      const parentBind = bone.parent && (pose?.getMatrix(bone.parent) ?? links.get(bone.parent));
+      if (bind && (!bone.parent || parentBind)) {
+        const world = matrix(bind);
+        this.#bindLocals.set(bone, parentBind ? mult(inverse(matrix(parentBind)), world) : world);
+      } else {
+        // Without a complete bind frame, pose the mesh relative to the loaded skeleton.
+        this.#bindLocals.set(bone, bone.transform.getMatrix());
+      }
+    }
     this.updateModels();
   }
   updateModels() {
@@ -736,11 +772,24 @@ class FBX_3D extends any3D {
     const vertex = [];
     const faces = [];
     const colors = [];
+    const bindWorld = new Map(), posedWorld = new Map(), boneMotion = new Map();
     for (const model of this.models) {
       if (!model.isVisible()) continue;
       for (const geometry of model.geometries) {
         if (geometry.polygonIndices.length === 0) continue;
-        const mesh = new FBX_3D_mesh(geometry, model, model.unitScale).getMesh(vertex.length);
+        const clusters = [];
+        for (const skin of geometry.skins) {
+          for (const { bone, indices, weights } of skin.clusters) {
+            if (!indices.length) continue;
+            if (!boneMotion.has(bone)) {
+              const fromBind = inverse(bone.getWorldMatrix(this.#bindLocals, bindWorld));
+              boneMotion.set(bone, mult(bone.getWorldMatrix(undefined, posedWorld), fromBind));
+            }
+            const matrix = mult(boneMotion.get(bone), model.getWorldMatrix(this.#bindLocals, bindWorld));
+            clusters.push({ indices, weights, matrix });
+          }
+        }
+        const mesh = new FBX_3D_mesh(geometry, model, model.unitScale, clusters).getMesh(vertex.length);
         vertex.push(...mesh.vertex);
         faces.push(...mesh.faces);
         colors.push(...mesh.colors);

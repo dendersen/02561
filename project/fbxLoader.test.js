@@ -452,6 +452,38 @@ function runFBXBoneTransformTests() {
   return { passed: true }
 }
 
+function runFBXTransformSetMatrixTests() {
+  const close = (first, second) => first.every((row, i) => row.every((value, j) =>
+    Math.abs(value - second[i][j]) < 1e-9))
+  const cases = [
+    [[12, -40, 75], [1, 2, 3], {}],
+    [[30, 90, -20], [-2, 1, 0.5], {}],
+    [[-60, 25, 170], [1, 1, 1], {
+      PreRotation: [10, 20, 30], PostRotation: [-15, 5, 40],
+      RotationPivot: [1, 2, 3], ScalingPivot: [-1, 0, 2], RotationOffset: [0.5, 0, -1]
+    }]
+  ]
+  for (let order = 0; order < 6; order++) {
+    for (const [rotation, scale, extra] of cases) {
+      const create = () => {
+        const entries = Object.entries({ ...extra }).map(([name, values]) => [name, "", "", "", ...values])
+        const properties = new FBX_properties([["RotationOrder", "enum", "", "", order], ...entries])
+        return new FBX_transform(properties)
+      }
+      const source = create().setTranslation(4, -5, 6).setRotation(rotation).setScale(scale)
+      const target = source.getMatrix()
+      const solved = create().setMatrix(target)
+      if (!close(solved.getMatrix(), target)) {
+        throw new Error(`setMatrix must reproduce rotation order ${order} with ${JSON.stringify(rotation)}`)
+      }
+    }
+  }
+  let failed = false
+  try { new FBX_transform(new FBX_properties()).setMatrix(scalem(1, 0, 1)) } catch { failed = true }
+  if (!failed) throw new Error("setMatrix must reject zero scale")
+  return { passed: true }
+}
+
 function runFBXModelTests() {
   const fbx = createFBXModelFixture()
   const models = fbx.getModels()
