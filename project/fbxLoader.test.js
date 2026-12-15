@@ -110,6 +110,57 @@ function runFBXMaterialTests() {
   return { passed: true }
 }
 
+function runFBXTextureTests() {
+  const props = values => values.map(value => new FBX_propertyPrimitive("test", value))
+  const node = value => ({ properties: props([value]), nodes: {} })
+  const uv = new Float64Array([0, 0, 1, 0.5])
+  const uvLayer = name => ({ properties: props([0]), nodes: {
+    Name: [node(name)],
+    MappingInformationType: [node("ByPolygonVertex")],
+    ReferenceInformationType: [node("IndexToDirect")],
+    UV: [node(uv)],
+    UVIndex: [node(new Int32Array([0, 1, 1]))]
+  } })
+  const texture = (id, file, uvSet) => ({
+    properties: props([id, `${file}\0\x01Texture`, ""]),
+    nodes: {
+      RelativeFilename: [node(`textures\\${file}`)],
+      FileName: [node(`C:\\art\\${file}`)],
+      Properties70: [{ nodes: { P: [{ properties: props(["UVSet", "KString", "", "", uvSet]), nodes: {} }] } }]
+    }
+  })
+  const content = new Uint8Array([1, 2, 3])
+  const fbx = Object.create(FBX.prototype)
+  fbx.nodes = {
+    Objects: { nodes: {
+      Geometry: [{ properties: props([1n, "geometry", "Mesh"]), nodes: { LayerElementUV: [uvLayer("UVTex"), uvLayer("bake")] } }],
+      Model: [{ properties: props([2n, "model", "Mesh"]), nodes: {} }],
+      Material: [{ properties: props([3n, "material", ""]), nodes: {} }],
+      Texture: [texture(5n, "body.jpg", "bake"), texture(6n, "other.jpg", "UVTex"), texture(7n, "mask.jpg", "UVTex")],
+      Video: [{ properties: props([8n, "video", "Clip"]), nodes: { Content: [node(content)] } }]
+    } },
+    Connections: { nodes: { C: [
+      ["OO", 1n, 2n], ["OO", 3n, 2n],
+      ["OP", 5n, 3n, "DiffuseColor"], ["OP", 6n, 3n, "DiffuseColor"], ["OP", 7n, 3n, "TransparencyFactor"],
+      ["OO", 8n, 5n]
+    ].map(values => ({ properties: props(values) })) } }
+  }
+  const group = fbx.getGeometry()[0][0]
+  const layers = group.layerelementuv
+  if (layers?.length !== 2 || layers[1].name !== "bake" || layers[0].mapping !== "ByPolygonVertex" ||
+      layers[0].reference !== "IndexToDirect" || layers[0].uv !== uv || layers[0].uvIndex.join(",") !== "0,1,1") {
+    throw new Error("UV layers must preserve name, mapping, reference, UV and index data")
+  }
+  const material = group.models[0].materials[0]
+  if (material.diffuseTexture?.id !== 5n || material.diffuseTexture.uvSet !== "bake" ||
+      material.diffuseTexture.relativeFilename !== "textures\\body.jpg" ||
+      material.diffuseTexture.name !== "body.jpg" || material.diffuseTexture.content !== content ||
+      material.transparencyTexture?.id !== 7n || material.transparencyTexture.content !== null) {
+    throw new Error("Materials must use the first diffuse texture, its transparency mask and embedded video content")
+  }
+  return { passed: true }
+}
+
 function runFBXDeformationTests() {
   const props = values => values.map(value => new FBX_propertyPrimitive("test", value))
   const field = value => [{ properties: props([value]), nodes: {} }]

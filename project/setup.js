@@ -270,29 +270,96 @@ function getBoneLimits(bone, defaults) {
   return { translation: read("Translation"), rotation: read("Rotation") };
 }
 
+/** @param {FBX} fbx */
+function getModelBoneLimits(fbx) {
+  const modelDefinition = fbx.nodes.Definitions?.nodes.ObjectType?.find(node =>
+    node.properties[0]?.value === "Model");
+  const template = modelDefinition?.nodes.PropertyTemplate?.find(node =>
+    node.properties[0]?.value === "FbxNode");
+  const defaults = new FBX_properties(template?.nodes.Properties70 ? unfold("Properties70", template) : []);
+  return fbx.getModels().filter(model => model.isBone).map(bone => {
+    const limits = getBoneLimits(bone, defaults);
+    const hasLimits = [...limits.translation, ...limits.rotation].some(limit =>
+      limit.min !== null || limit.max !== null);
+    return { bone, limits, hasLimits };
+  }).sort((a, b) => Number(b.hasLimits) - Number(a.hasLimits));
+}
+
 /** Edit a bone's absolute local translation (FBX units) and Euler rotation (degrees). */
 class BoneControll{
   /** @param {FBX_model} bone @param {ReturnType<typeof getBoneLimits>} [limits] */
   constructor(bone, limits = getBoneLimits(bone, new FBX_properties())){
     this.bone = bone;
     this.limits = limits;
-    const sliders = label => Array.from("XYZ", axis =>
-      new Slider(-1, 1, 0, "any", true, `${bone.name} ${label}${axis}`));
+    this.spans = new Map();
+    const sliders = label => Array.from("XYZ", axis => {
+      const name = `${bone.name} ${label}${axis}`;
+      const slider = new Slider(-1, 1, 0, "any", true, name);
+      const span = document.createElement("input");
+      span.type = "number";
+      span.min = "0";
+      span.step = "any";
+      span.className = "bone-span";
+      span.setAttribute("aria-label", `${name} half-span`);
+      span.title = "Half-span around the slider range midpoint";
+      const wrapper = document.createElement("span");
+      wrapper.append(" +/- ", span);
+      slider.input.insertAdjacentElement("afterend", wrapper);
+      const state = { input: span, override: null, fallback: null };
+      this.spans.set(slider, state);
+      span.addEventListener("input", () => span.setCustomValidity(""));
+      span.addEventListener("change", () => {
+        const halfSpan = span.valueAsNumber;
+        const center = Number(slider.input.min) / 2 + Number(slider.input.max) / 2;
+        const min = center - halfSpan;
+        const max = center + halfSpan;
+        if (!Number.isFinite(halfSpan) || halfSpan < 0 ||
+            !Number.isFinite(min) || !Number.isFinite(max)) {
+          span.setCustomValidity("Enter a non-negative finite span.");
+          span.reportValidity();
+          return;
+        }
+        span.setCustomValidity("");
+        const previous = slider.Get();
+        state.override = { min, max };
+        slider.input.min = min;
+        slider.input.max = max;
+        slider.input.value = previous;
+        if (slider.Get() !== previous) slider.input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return slider;
+    });
     this.translation = sliders("");
     this.rotation = sliders("Rot ");
     this.setSliders();
   }
   setSliders(){
-    const sync = (sliders, values, limits) => sliders.forEach((slider, axis) => {
+    const sync = (sliders, values, limits, halfSpan) => sliders.forEach((slider, axis) => {
       const value = values[axis];
-      const { min, max } = limits[axis];
-      slider.input.min = Math.min(value, min ?? Math.min(value - 1, max ?? value - 1));
-      slider.input.max = Math.max(value, max ?? Math.max(value + 1, min ?? value + 1));
+      const state = this.spans.get(slider);
+      const limit = limits[axis];
+      // Missing file bounds are fixed around the starting value; re-centring them on every
+      // pose would leave the thumb in the middle, so pose changes would look like no movement.
+      state.fallback ??= {
+        min: limit.min ?? Math.min(value - halfSpan, limit.max ?? value - halfSpan),
+        max: limit.max ?? Math.max(value + halfSpan, limit.min ?? value + halfSpan)
+      };
+      const { min, max } = state.override ?? {
+        min: limit.min ?? state.fallback.min, max: limit.max ?? state.fallback.max
+      };
+      slider.input.min = Math.min(value, min);
+      slider.input.max = Math.max(value, max);
       slider.input.value = value;
       slider.updated = false;
+      state.input.value = Number(slider.input.max) / 2 - Number(slider.input.min) / 2;
+      state.input.setCustomValidity("");
     });
-    sync(this.translation, this.bone.transform.translation, this.limits.translation);
-    sync(this.rotation, this.bone.transform.rotation, this.limits.rotation);
+    const { translation, rotation } = this.bone.transform;
+    // Without file limits: a bone may move about as far as its offset from the parent
+    // (at least 1 unit), and turn a full revolution around its starting angle.
+    this.translationSpan ??= Math.max(1, Math.hypot(...translation));
+    sync(this.translation, translation, this.limits.translation, this.translationSpan);
+    sync(this.rotation, rotation, this.limits.rotation, 180);
   }
   /** @returns {boolean} whether the bone was changed */
   updateBone(){
@@ -353,14 +420,13 @@ async function main() {
       const fbx = await load();
       if (!fbx) throw new Error("The file could not be fetched.");
       const deformers = fbx.getDeformations();
+      const bones = getModelBoneLimits(fbx);
       const drawable = new FBX_3D(device, pipeline, fbx);
       // A newer selection finished first; drop this one.
       if (id !== request) return;
       while (settings.lastChild !== modelControlsStart) settings.lastChild.remove();
-      for (const old of objects.splice(0, objects.length, drawable)) {
-        for (const name of ["positionBuffer", "colorBuffer", "texcoordBuffer"]) old[name]?.destroy();
-      }
-      createModelControls(fbx, deformers);
+      for (const old of objects.splice(0, objects.length, drawable)) old.destroy();
+      createModelControls(fbx, deformers, bones);
       shown = value;
       modelDrop.input.value = value;
     } catch (error) {
@@ -405,33 +471,31 @@ async function main() {
 }
 
 /**
+ * Poses listed in the pose dropdown: rest poses, or bind poses when the file has none.
+ * @param {FBXDeformations} deformers
+ */
+function modelPoses(deformers) {
+  if (deformers.restPoses?.length) return deformers.restPoses;
+  console.warn("No rest poses found in the FBX model.");
+  return deformers.bindPoses ?? [];
+}
+
+/**
  * Add the pose dropdown and bone sliders for one model to #settings.
  * @param {FBX} fbx
  * @param {FBXDeformations} deformers
+ * @param {ReturnType<typeof getModelBoneLimits>} [bones]
  */
-function createModelControls(fbx, deformers) {
-  let poses = deformers.restPoses;
-  if (!poses || poses.length === 0) {
-    console.warn("No rest poses found in the FBX model.");
-    poses = deformers.bindPoses;
-  }
+function createModelControls(fbx, deformers, bones) {
+  const poses = modelPoses(deformers);
   new DocItem(document.createElement("br"))
   const poseNames = poses.map(pose => pose.name);
-  const drop = new DropDown([...poseNames, CUSTOM_POSE],poseNames[0] ?? CUSTOM_POSE,"select pose");
+  // The model starts in the transforms stored in the file, which can differ from every pose.
+  savedPoses.set(fbx, { [ORIGINAL_POSE]: snapshotBones(fbx) });
+  const drop = new DropDown([ORIGINAL_POSE, ...poseNames, CUSTOM_POSE], ORIGINAL_POSE, "select pose");
   // Nothing has been customized yet; boneUpdate enables it after the first slider edit.
   drop.input.querySelector(`option[value="${CUSTOM_POSE}"]`).disabled = true;
-  const modelDefinition = fbx.nodes.Definitions?.nodes.ObjectType?.find(node =>
-    node.properties[0]?.value === "Model");
-  const template = modelDefinition?.nodes.PropertyTemplate?.find(node =>
-    node.properties[0]?.value === "FbxNode");
-  const defaults = new FBX_properties(template?.nodes.Properties70 ? unfold("Properties70", template) : []);
-  const bones = fbx.getModels().filter(model => model.isBone).map(bone => {
-    const limits = getBoneLimits(bone, defaults);
-    const hasLimits = [...limits.translation, ...limits.rotation].some(limit =>
-      limit.min !== null || limit.max !== null);
-    return { bone, limits, hasLimits };
-  });
-  bones.sort((a, b) => Number(b.hasLimits) - Number(a.hasLimits));
+  bones ??= getModelBoneLimits(fbx);
   const controllers = bones.map(({ bone, limits }) => new BoneControll(bone, limits));
   for (const controller of controllers) {
     const update = () => boneUpdate([controller], drop, fbx);
@@ -451,9 +515,10 @@ function createModelControls(fbx, deformers) {
 function boneUpdate(controllers, dropDown, fbx) {
   if (dropDown.hasUpdate()) {
     const pose = dropDown.Get();
-    if (pose === CUSTOM_POSE) {
-      for (const [bone, { translation, rotation }] of customPoses.get(fbx) ?? []) {
-        bone.transform.setTranslation(translation).setRotation(rotation);
+    const saved = savedPoses.get(fbx)?.[pose];
+    if (pose === ORIGINAL_POSE || pose === CUSTOM_POSE) {
+      for (const [bone, { translation, rotation, scale }] of saved ?? []) {
+        bone.transform.setTranslation(translation).setRotation(rotation).setScale(scale);
       }
     } else {
       setPose(fbx, pose);
@@ -464,18 +529,31 @@ function boneUpdate(controllers, dropDown, fbx) {
     const edited = controllers.map(controller => controller.updateBone()).some(Boolean);
     if (!edited) return;
     // Remember every bone, so switching to a pose and back to "custom" restores this edit.
-    customPoses.set(fbx, new Map(fbx.getModels().filter(model => model.isBone).map(bone =>
-      [bone, { translation: bone.transform.translation.slice(), rotation: bone.transform.rotation.slice() }])));
+    const saved = savedPoses.get(fbx) ?? {};
+    saved[CUSTOM_POSE] = snapshotBones(fbx);
+    savedPoses.set(fbx, saved);
     const option = dropDown.input.querySelector(`option[value="${CUSTOM_POSE}"]`);
     if (option) option.disabled = false;
     dropDown.input.value = CUSTOM_POSE;
   }
 }
 
-/** Dropdown value for slider-edited bones; real pose values always carry FBX's "\0\x01Pose" suffix. */
+/** Dropdown value for the file's loaded transforms; real pose values always carry FBX's "\0\x01Pose" suffix. */
+const ORIGINAL_POSE = "Original";
+/** Dropdown value for slider-edited bones. */
 const CUSTOM_POSE = "custom";
-/** @type {WeakMap<FBX, Map<FBX_model, {translation: number[], rotation: number[]}>>} */
-const customPoses = new WeakMap();
+/** @typedef {Map<FBX_model, {translation: number[], rotation: number[], scale: number[]}>} BoneSnapshot */
+/** @type {WeakMap<FBX, Record<string, BoneSnapshot>>} */
+const savedPoses = new WeakMap();
+
+/** @param {FBX} fbx @returns {BoneSnapshot} */
+function snapshotBones(fbx) {
+  return new Map(fbx.getModels().filter(model => model.isBone).map(bone => [bone, {
+    translation: bone.transform.translation.slice(),
+    rotation: bone.transform.rotation.slice(),
+    scale: bone.transform.scale.slice()
+  }]));
+}
 
 /**
  * Move every bone stored in the named pose to that pose. Bones the pose omits keep
@@ -499,7 +577,12 @@ function setPose(fbx, newPose){
     const isLocal = pose instanceof FBX_restPose && pose.isLocal(bone);
     const local = isLocal || !bone.parent ? matrix(flat)
       : mult(inverse(bone.parent.getWorldMatrix()), matrix(flat));
+    const previous = bone.transform.rotation.slice();
     bone.transform.setMatrix(local);
+    // Whole turns don't change the orientation; keep each angle near its previous value so
+    // sliders don't jump across their range between equivalent angles.
+    bone.transform.setRotation(bone.transform.rotation.map((angle, axis) =>
+      angle + 360 * Math.round((previous[axis] - angle) / 360)));
   }
 }
 

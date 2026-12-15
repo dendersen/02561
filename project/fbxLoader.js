@@ -14,7 +14,9 @@
  * @typedef {FBX_node & {properties: FBX_propertyPrimitive[], nodes: Record<string, FBXParsedNode[]>, nullBytes?: Uint8Array}} FBXParsedNode
  * @typedef {{index?: number, name?: string, mapping: string, reference: string, colors: Float64Array, colorIndex?: Int32Array}} FBXColorLayer
  * @typedef {{mapping: string, reference: string, materials: Int32Array}} FBXMaterialLayer
- * @typedef {{id: bigint, name: string, properties70: FBXPropertyEntry[] | null}} FBXMaterialData
+ * @typedef {{index?: number, name?: string, mapping: string, reference: string, uv: Float64Array, uvIndex?: Int32Array}} FBXUVLayer
+ * @typedef {{id: bigint, name: string, relativeFilename: string, fileName: string, uvSet: string | null, content: Uint8Array | null}} FBXTextureData
+ * @typedef {{id: bigint, name: string, properties70: FBXPropertyEntry[] | null, diffuseTexture?: FBXTextureData | null, transparencyTexture?: FBXTextureData | null}} FBXMaterialData
  * @typedef {{id: bigint, name: string, type: string, properties70: FBXPropertyEntry[] | null, materials: FBXMaterialData[]}} FBXModelData
  * @typedef {{id: bigint, name: string, type: string, parentId: bigint | null, properties70: FBXPropertyEntry[]}} FBXBoneData
  * @typedef {{id: bigint, name: string, translation: number[], rotation: number[]}} FBXBoneTransform
@@ -42,6 +44,7 @@
  * @property {Int32Array} [polygonvertexindex]
  * @property {FBXColorLayer[]} [layerelementcolor]
  * @property {FBXMaterialLayer[]} [layerelementmaterial]
+ * @property {FBXUVLayer[]} [layerelementuv]
  * @property {FBXPropertyEntry[]} [properties70]
  * @property {FBXModelData[]} models
  * @property {FBXSkinData[]} [skins]
@@ -456,17 +459,32 @@ class FBX{
     const materials = new Map((objects.Material || []).map(material =>
       [material.properties[0].value, material]
     ));
+    const connections = (this.nodes.Connections?.nodes.C || []).map(connection =>
+      /** @type {[string, bigint, bigint, string?]} */ (connection.properties.map(property => property.value)));
+    const textures = readTextures(objects, connections);
+    /** @type {Map<bigint, FBXTextureData>} */
+    const diffuseTextures = new Map();
+    /** @type {Map<bigint, FBXTextureData>} */
+    const transparencyTextures = new Map();
+    for (const [kind, source, destination, property] of connections) {
+      if (kind !== "OP" || !textures.has(source)) continue;
+      // Layered textures are not blended; the first connected one is used.
+      const slot = property === "DiffuseColor" ? diffuseTextures
+        : property === "TransparencyFactor" ? transparencyTextures : null;
+      if (slot && !slot.has(destination)) slot.set(destination, textures.get(source));
+    }
     /** @type {Map<bigint, FBXMaterialData[]>} */
     const modelMaterials = new Map();
-    for (const connection of this.nodes.Connections?.nodes.C || []) {
-      const [kind, source, destination] = /** @type {[string, bigint, bigint]} */ (connection.properties.map(property => property.value));
+    for (const [kind, source, destination] of connections) {
       if (kind !== "OO" || !materials.has(source) || !models.has(destination)) continue;
       if (!modelMaterials.has(destination)) modelMaterials.set(destination, []);
       const material = materials.get(source);
       modelMaterials.get(destination).push({
         id: source,
         name: material.properties[1].value,
-        properties70: material.nodes.Properties70 ? unfold("Properties70", material) : null
+        properties70: material.nodes.Properties70 ? unfold("Properties70", material) : null,
+        diffuseTexture: diffuseTextures.get(source) || null,
+        transparencyTexture: transparencyTextures.get(source) || null
       });
     }
     const geometryIds = new Set((objects.Geometry || []).map(geometry => geometry.properties[0].value));
@@ -930,6 +948,40 @@ class FBX_unfoldColorLayer extends FBX_unfoldAction {
   }
 }
 
+class FBX_unfoldUVLayer extends FBX_unfoldAction {
+  /**
+   * @param {string} name
+   * @param {FBXParsedNode} target
+   * @param {FBX_unfoldAction[]} actions
+   * @returns {unknown}
+   */
+  apply(name, target, actions) {
+    /**
+     * @param {string} key
+     * @param {boolean} [required=true]
+     * @returns {FBXPropertyValue | undefined}
+     */
+    const read = (key, required = true) => {
+      const nodes = target.nodes[key];
+      if (!nodes && !required) return undefined;
+      if (!nodes || nodes.length !== 1 || nodes[0].properties.length !== 1) {
+        throw new Error(`[${name}] Invalid or missing ${key} in UV layer.`);
+      }
+      return nodes[0].properties[0].value;
+    };
+    const layerName = read("Name", false);
+    const result = {
+      index: target.properties[0]?.value,
+      name: typeof layerName === "string" ? layerName.split("\0")[0] : undefined,
+      mapping: read("MappingInformationType"),
+      reference: read("ReferenceInformationType"),
+      uv: read("UV"),
+      uvIndex: read("UVIndex", false)
+    };
+    return actions[0].apply(name, result, actions.slice(1));
+  }
+}
+
 class FBX_unfoldMaterialLayer extends FBX_unfoldAction {
   /**
    * @param {string} name
@@ -1140,6 +1192,10 @@ class FBX_material {
     this.id = data.id;
     this.name = data.name.split("\0")[0];
     this.properties = new FBX_properties(data.properties70 || []);
+    /** Image used in place of the diffuse color, or null. */
+    this.diffuseTexture = data.diffuseTexture || null;
+    /** Grayscale mask where white is transparent, or null. */
+    this.transparencyTexture = data.transparencyTexture || null;
   }
   /** @returns {number[]} */
   getDiffuseColor() {
@@ -1173,6 +1229,7 @@ class FBX_geometry {
     this.polygonIndices = data.polygonvertexindex || new Int32Array();
     this.colorLayers = data.layerelementcolor || [];
     this.materialLayers = data.layerelementmaterial || [];
+    this.uvLayers = data.layerelementuv || [];
     this.properties = new FBX_properties(data.properties70 || []);
     /** @type {FBX_skin[]} */
     this.skins = [];
@@ -1472,7 +1529,7 @@ class FBX_model {
 }
 
 // types that are not currently parsed:
-const broken = ["Layer","LayerElementUV","LayerElementNormal"]
+const broken = ["Layer","LayerElementNormal"]
 /**
  * The action chain determines the output schema; dynamic intermediates stay unknown.
  * @template [T=unknown]
@@ -1488,6 +1545,7 @@ function unfold(key, data, name = undefined) {
     "Properties70": [new FBX_unfoldNode("Properties70", false), new FBX_unfoldNode("P", true, false, 1, [], true), new FBX_unfoldProperty(false)],
     "LayerElementColor": [new FBX_unfoldNode("LayerElementColor", false, false), new FBX_unfoldColorLayer()],
     "LayerElementMaterial": [new FBX_unfoldNode("LayerElementMaterial", false, false), new FBX_unfoldMaterialLayer()],
+    "LayerElementUV": [new FBX_unfoldNode("LayerElementUV", false, false), new FBX_unfoldUVLayer()],
     "Layer": [new FBX_unfoldNode("Layer", false), new FBX_unfoldNode(["LayerElement","Version"], true, false, 1, ["Version"]), new FBX_unfoldSplit([["Version","LayerVersion"],["LayerElement", "LayerElement"]])],
     "LayerElement": [new FBX_unfoldNode(["Type","TypedIndex"], false), new FBX_unfoldSplit([["Type","LayerElementType"],["TypedIndex", "LayerElementTypedIndex"]])],
     "LayerVersion": [new FBX_unfoldProperty()],
@@ -1536,6 +1594,46 @@ function geometryData(geometryNodes, geometryModels) {
     console.warn("Missing geometry node keys:", missing);
   }
   return groups;
+}
+
+/**
+ * Texture objects keyed by id. Embedded image bytes come from a connected Video's Content.
+ * @param {Record<string, FBXObjectNode[]>} objects
+ * @param {[string, bigint, bigint, string?][]} connections
+ * @returns {Map<bigint, FBXTextureData>}
+ */
+function readTextures(objects, connections) {
+  /** @param {FBXParsedNode} node @param {string} key */
+  const value = (node, key) => node.nodes[key]?.[0]?.properties[0]?.value;
+  /** @param {unknown} data */
+  const text = data => typeof data === "string" ? data.split("\0")[0] : "";
+  const videos = new Map((objects.Video || []).map(video => [video.properties[0].value, video]));
+  /** @type {Map<bigint, FBXTextureData>} */
+  const textures = new Map();
+  for (const node of objects.Texture || []) {
+    const id = node.properties[0].value;
+    const uvSet = node.nodes.Properties70
+      ? unfold("Properties70", node)?.find(entry => entry[0] === "UVSet")?.[4]
+      : undefined;
+    textures.set(id, {
+      id,
+      name: text(node.properties[1].value),
+      relativeFilename: text(value(node, "RelativeFilename")),
+      fileName: text(value(node, "FileName")),
+      uvSet: typeof uvSet === "string" && uvSet ? uvSet : null,
+      content: null
+    });
+  }
+  for (const [kind, source, destination] of connections) {
+    if (kind !== "OO" || !videos.has(source) || !textures.has(destination)) continue;
+    const video = videos.get(source);
+    const texture = textures.get(destination);
+    const content = value(video, "Content");
+    if (content instanceof Uint8Array && content.length > 0) texture.content = content;
+    texture.relativeFilename ||= text(value(video, "RelativeFilename"));
+    texture.fileName ||= text(value(video, "Filename"));
+  }
+  return textures;
 }
 
 /**

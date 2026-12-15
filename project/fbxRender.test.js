@@ -115,6 +115,41 @@ function runFBXMaterialColorTests() {
   return { passed: true };
 }
 
+function runFBXMeshUVTests() {
+  const group = {
+    vertices: new Float64Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]),
+    polygonvertexindex: new Int32Array([0, 1, -3, 0, 2, -4]),
+    layerelementmaterial: [{ mapping: "ByPolygon", reference: "IndexToDirect", materials: new Int32Array([0, 1]) }],
+    layerelementuv: [
+      { name: "UVTex", mapping: "ByControlPoint", reference: "Direct", uv: new Float64Array([0, 0, 1, 0, 0, 1, 1, 1]) },
+      { name: "bake", mapping: "ByPolygonVertex", reference: "IndexToDirect",
+        uv: new Float64Array([0.1, 0.2, 0.3, 0.4]), uvIndex: new Int32Array([0, 1, 0, 1, 1, -1]) }
+    ]
+  };
+  const textured = { name: "textured", properties70: [], diffuseTexture: { id: 1n, uvSet: "bake" } };
+  const plain = { name: "plain", properties70: [["DiffuseColor", "", "", "", 1, 0, 0]] };
+  const model = { name: "test", properties70: [], materials: [textured, plain] };
+  const mesh = new FBX_3D_mesh(group, model);
+  if (JSON.stringify(mesh.texcoords) !== "[[0.1,0.2],[0.3,0.4],[0.1,0.2],[0,0],[0,1],[1,1]]") {
+    throw new Error("Corners must use the texture's UV set, and fall back to the first layer.");
+  }
+  if (mesh.faceTextures.length !== 2 || mesh.faceTextures[0] !== textured || mesh.faceTextures[1] !== null) {
+    throw new Error("Only faces of materials with a diffuse texture may be textured.");
+  }
+  const noUV = new FBX_3D_mesh({ ...group, layerelementuv: [] }, model);
+  if (noUV.faceTextures[0] !== null || JSON.stringify(noUV.texcoords[0]) !== "[0,0]") {
+    throw new Error("Textures need a UV layer to be applied.");
+  }
+  let failed = false;
+  try {
+    new FBX_3D_mesh({ ...group, layerelementuv: [{ ...group.layerelementuv[1], uvIndex: new Int32Array([9]) }] }, model);
+  } catch (error) {
+    failed = error.message.includes("Invalid FBX UV index");
+  }
+  if (!failed) throw new Error("Invalid FBX UV indices must fail.");
+  return { passed: true };
+}
+
 function runFBXModelRenderTests() {
   const fbx = createFBXModelFixture();
   const models = fbx.getModels();
@@ -195,7 +230,7 @@ function runFBXBoneSliderTests() {
     if (!equal(sliders.map(slider => slider.Get()), [-3.25, 4, 1, 120, -30, 45])) {
       throw new Error("Bone sliders must start at the actual local transform without clamping.");
     }
-    const values = [-3.5, 4.125, 0.75, 75.5, -12, 52.25];
+    const values = [-3.5, 4.125, 0.75, 119.5, -29.5, 45.25];
     sliders.forEach((slider, axis) => {
       slider.input.value = values[axis];
       slider.input.dispatchEvent(new Event("input"));
@@ -217,6 +252,10 @@ function runFBXBoneSliderTests() {
       boneUpdate([controller], drop, fbx);
     };
     choose("bind");
+    const x = controller.translation[0].input;
+    if (!equal([Number(x.min), Number(x.max), Number(x.value)], [-10, 2, -10])) {
+      throw new Error("Selecting a pose must move the slider within a stable range, not re-centre it.");
+    }
     if (equal(controller.translation.map(slider => slider.Get()), values.slice(0, 3))) {
       throw new Error("Selecting a pose must replace the custom transform.");
     }
@@ -225,6 +264,160 @@ function runFBXBoneSliderTests() {
     if (!equal([...restored.translation, ...restored.rotation], values) ||
         !equal(sliders.map(slider => slider.Get()), values)) {
       throw new Error("Selecting custom must restore the last slider-edited pose.");
+    }
+  } finally {
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else {
+      document.getElementById("settings")?.remove();
+    }
+  }
+  return { passed: true };
+}
+
+function runFBXBoneLimitTests() {
+  const entries = [
+    ["RotationActive", 1], ["RotationMin", -30, -40, -50], ["RotationMax", 30, 40, 50],
+    ["RotationMinX", 1], ["RotationMaxX", 1], ["TranslationActive", 1],
+    ["TranslationMin", -2, -3, -4], ["TranslationMinY", 1]
+  ];
+  const props = values => values.map(value => new FBX_propertyPrimitive("test", value));
+  const template = { properties: props(["FbxNode"]), nodes: {
+    Properties70: [{ nodes: { P: entries.map(([name, ...values]) => ({
+      properties: props([name, "", "", "", ...values]), nodes: {}
+    })) } }]
+  } };
+  const defaults = new FBX_properties(unfold("Properties70", template));
+  const unlimited = new FBX_model(1n, "unlimited", "LimbNode", [
+    ["RotationActive", "", "", "", 0], ["TranslationActive", "", "", "", 0]
+  ]);
+  const limited = new FBX_model(2n, "limited", "LimbNode", [
+    ["RotationMax", "", "", "", 45, 40, 50]
+  ]);
+  limited.transform.setTranslation(0, 0, 7).setRotation(90, 0, 0);
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  try {
+    const controller = new BoneControll(limited, getBoneLimits(limited, defaults));
+    const range = slider => [Number(slider.input.min), Number(slider.input.max), slider.Get()];
+    if (!equal(range(controller.rotation[0]), [-30, 90, 90]) ||
+        !equal(range(controller.rotation[1]), [-180, 180, 0]) ||
+        !equal(range(controller.translation[1]), [-3, 7, 0]) ||
+        !equal(range(controller.translation[2]), [0, 14, 7]) ||
+        controller.spans.get(controller.rotation[0]).input.valueAsNumber !== 60) {
+      throw new Error("Slider limits must use active FBX bounds, defaults, and preserve out-of-range poses.");
+    }
+    limited.transform.setRotation(20, 0, 0);
+    controller.setSliders();
+    if (!equal(range(controller.rotation[0]), [-30, 45, 20]) ||
+        controller.spans.get(controller.rotation[0]).input.valueAsNumber !== 37.5) {
+      throw new Error("Slider limits must return to the file bounds when the pose is in range.");
+    }
+    limited.transform.setTranslation(0, -10, 7);
+    controller.setSliders();
+    if (!equal(range(controller.translation[1]), [-10, 7, -10])) {
+      throw new Error("A one-sided limit must keep its starting fallback and stay reachable outside it.");
+    }
+    const fbx = {
+      nodes: { Definitions: { nodes: { ObjectType: [{
+        properties: props(["Model"]), nodes: { PropertyTemplate: [template] }
+      }] } } },
+      getModels: () => [unlimited, limited]
+    };
+    const start = document.getElementById("settings").lastChild;
+    createModelControls(fbx, { restPoses: [], bindPoses: [] });
+    const labels = [];
+    for (let item = start.nextSibling; item; item = item.nextSibling) {
+      if (item.tagName === "LABEL") labels.push(item.textContent);
+    }
+    if (labels.indexOf("limited X") < 0 ||
+        labels.indexOf("limited X") > labels.indexOf("unlimited X")) {
+      throw new Error("Bones with active limits must appear before bones without limits.");
+    }
+    const unbounded = new BoneControll(unlimited, getBoneLimits(unlimited, defaults));
+    if (!equal(range(unbounded.rotation[0]), [-180, 180, 0]) ||
+        !equal(range(unbounded.translation[0]), [-1, 1, 0])) {
+      throw new Error("Inactive limits must allow a full turn and move at least one unit.");
+    }
+    const rotation = controller.rotation[0];
+    rotation.input.addEventListener("input", () => controller.updateBone());
+    const rotationSpan = controller.spans.get(rotation).input;
+    rotationSpan.value = "10";
+    rotationSpan.dispatchEvent(new Event("change"));
+    if (!equal(range(rotation), [-2.5, 17.5, 17.5]) || limited.transform.rotation[0] !== 17.5) {
+      throw new Error("Editing an asymmetric range must keep its midpoint and clamp the bone.");
+    }
+    limited.properties.set("RotationMin", [50, -40, -50]);
+    let failed = false;
+    try { getBoneLimits(limited, defaults); } catch (error) { failed = error.message.includes("limits"); }
+    if (!failed) throw new Error("Contradictory active bounds must be rejected.");
+  } finally {
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else {
+      document.getElementById("settings")?.remove();
+    }
+  }
+  return { passed: true };
+}
+
+function runFBXBoneSpanTests() {
+  const fbx = createFBXModelFixture();
+  const bone = fbx.getModels().find(model => model.isBone);
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  try {
+    createModelControls(fbx, fbx.getDeformations());
+    const panel = document.getElementById("settings");
+    const span = panel.querySelector('input[aria-label="bone X half-span"]');
+    const slider = span.parentElement.previousElementSibling;
+    const drop = Array.from(panel.querySelectorAll("select")).at(-1);
+    const bounds = () => [Number(slider.min), Number(slider.max), Number(slider.value)];
+    const changeSpan = value => {
+      span.value = value;
+      span.dispatchEvent(new Event("input", { bubbles: true }));
+      span.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    // The fixture loads the bone at x=0 but its bind pose puts it at x=-10.
+    if (drop.value !== "Original" || bone.transform.translation[0] !== 0) {
+      throw new Error("The model must start in its loaded transforms, shown as the Original pose.");
+    }
+    if (span.valueAsNumber !== 1 || !equal(bounds(), [-1, 1, 0])) {
+      throw new Error("The half-span must show the initial slider range.");
+    }
+    changeSpan("2");
+    if (!equal(bounds(), [-2, 2, 0]) || drop.value !== "Original") {
+      throw new Error("Changing the span without moving the bone must only resize the slider.");
+    }
+    slider.value = "1.5";
+    slider.dispatchEvent(new Event("input", { bubbles: true }));
+    changeSpan("0.5");
+    if (!equal(bounds(), [-0.5, 0.5, 0.5]) || bone.transform.translation[0] !== 0.5 ||
+        drop.value !== "custom") {
+      throw new Error("Narrowing the span must clamp the bone and select the custom pose.");
+    }
+    drop.value = "bind";
+    drop.dispatchEvent(new Event("change"));
+    if (!equal(bounds(), [-10, 0.5, -10]) || span.valueAsNumber !== 5.25) {
+      throw new Error("An out-of-range pose must remain visible and update the displayed span.");
+    }
+    drop.value = "Original";
+    drop.dispatchEvent(new Event("change"));
+    if (bone.transform.translation[0] !== 0 || slider.value !== "0") {
+      throw new Error("Selecting Original must restore the loaded transforms, not the last edit.");
+    }
+    drop.value = "custom";
+    drop.dispatchEvent(new Event("change"));
+    if (!equal(bounds(), [-0.5, 0.5, 0.5]) || span.valueAsNumber !== 0.5) {
+      throw new Error("The edited span must persist when switching poses.");
+    }
+    changeSpan("-1");
+    if (span.validity.valid || !equal(bounds(), [-0.5, 0.5, 0.5])) {
+      throw new Error("Invalid spans must be reported without changing the slider.");
+    }
+    changeSpan("0");
+    if (!equal(bounds(), [0, 0, 0]) || bone.transform.translation[0] !== 0) {
+      throw new Error("A zero span must clamp the bone to the range midpoint.");
     }
   } finally {
     if (settings) {
@@ -258,6 +451,11 @@ function runFBXSetPoseTests() {
   setPose(fbx, "rest");
   if (!near([...bone.transform.translation, ...bone.transform.rotation], [1, 2, 3, 0, 0, 30])) {
     throw new Error("Local rest-pose matrices must become the bone's local transform.");
+  }
+  bone.transform.setRotation(0, 0, 370);
+  setPose(fbx, "rest");
+  if (!near(bone.transform.rotation, [0, 0, 390])) {
+    throw new Error("Posed angles must stay within a half turn of the previous angle.");
   }
   let failed = false;
   try { setPose(fbx, "missing"); } catch { failed = true; }

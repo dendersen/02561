@@ -127,11 +127,17 @@ class DrawAble3D{
       }
     }
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.getTextureBindGroup().Get());
     pass.setVertexBuffer(0, this.positionBuffer);
     pass.setVertexBuffer(1, this.colorBuffer);
     pass.setVertexBuffer(2, this.texcoordBuffer);
-    pass.draw(this.drawVertexCount);
+    for (const { bindGroup, first, count } of this.getDrawGroups()) {
+      pass.setBindGroup(0, bindGroup.Get());
+      pass.draw(count, 1, first);
+    }
+  }
+  /** Vertex ranges that share a bind group; subclasses split this to bind several textures. */
+  getDrawGroups(){
+    return [{ bindGroup: this.getTextureBindGroup(), first: 0, count: this.drawVertexCount }];
   }
     geometryHasChanged(){
     if (!this.geometryCache) {
@@ -538,6 +544,8 @@ class FBX_3D_mesh{
     this.vertex = mesh.vertex;
     this.colors = mesh.colors;
     this.faces = mesh.faces;
+    this.texcoords = mesh.texcoords;
+    this.faceTextures = mesh.faceTextures;
   }
   #readLayers(vertexGroup, model) {
     const colorLayers = vertexGroup.colorLayers || vertexGroup["layerelementcolor"] || [];
@@ -561,7 +569,11 @@ class FBX_3D_mesh{
     if (colorLayer && colorLayer.colors.length % 4 !== 0) {
       throw new Error("FBX colors must be grouped in RGBA values.");
     }
-    return { colorLayer, materialLayer, materials, useMaterial };
+    const uvLayers = vertexGroup.uvLayers || vertexGroup["layerelementuv"] || [];
+    for (const uvLayer of uvLayers) {
+      if (uvLayer.uv.length % 2 !== 0) throw new Error("FBX UVs must be grouped in pairs.");
+    }
+    return { colorLayer, materialLayer, materials, useMaterial, uvLayers };
   }
   #createTransform(model) {
     const transformValue = (name, defaultValue) => {
@@ -627,7 +639,7 @@ class FBX_3D_mesh{
     }
     return vec4(...rgb.map(channel => channel * intensity), 1);
   }
-  #getMaterialColor(polygonIndex, model, materialLayer, materials, materialColors) {
+  #getMaterialIndex(polygonIndex, model, materialLayer, materials) {
     let materialIndex = 0;
     if (materialLayer) {
       if (!["IndexToDirect", "Index", "Direct"].includes(materialLayer.reference)) {
@@ -644,6 +656,9 @@ class FBX_3D_mesh{
     if (!Number.isInteger(materialIndex) || materialIndex < 0 || materialIndex >= materials.length) {
       throw new Error(`Invalid FBX material index ${materialIndex} for model ${model.name}.`);
     }
+    return materialIndex;
+  }
+  #getMaterialColor(materialIndex, materials, materialColors) {
     if (!materialColors[materialIndex]) {
       materialColors[materialIndex] = this.#readMaterialColor(materials[materialIndex]);
     }
@@ -674,17 +689,56 @@ class FBX_3D_mesh{
     if (!color.every(Number.isFinite)) throw new Error(`Invalid FBX color at index ${colorIndex}.`);
     return color;
   }
-  #createFaces(vertex, model, { colorLayer, materialLayer, materials, useMaterial }) {
+  #getUV(uvLayer, index, cornerIndex, polygonIndex) {
+    let mappedIndex;
+    switch (uvLayer.mapping) {
+      case "ByPolygonVertex": mappedIndex = cornerIndex; break;
+      case "ByVertice":
+      case "ByVertex":
+      case "ByControlPoint": mappedIndex = index; break;
+      case "ByPolygon": mappedIndex = polygonIndex; break;
+      case "AllSame": mappedIndex = 0; break;
+      default: throw new Error(`Unsupported FBX UV mapping: ${uvLayer.mapping}`);
+    }
+    let uvIndex;
+    switch (uvLayer.reference) {
+      case "Direct": uvIndex = mappedIndex; break;
+      case "Index":
+      case "IndexToDirect": uvIndex = uvLayer.uvIndex?.[mappedIndex]; break;
+      default: throw new Error(`Unsupported FBX UV reference: ${uvLayer.reference}`);
+    }
+    // Unmapped corners (index -1) get the texture origin.
+    if (uvIndex === -1) return vec2(0, 0);
+    if (!Number.isInteger(uvIndex) || uvIndex < 0 || uvIndex * 2 + 1 >= uvLayer.uv.length) {
+      throw new Error(`Invalid FBX UV index ${uvIndex}.`);
+    }
+    // Textures are uploaded with flipY, so FBX's bottom-left UV origin matches directly.
+    return vec2(uvLayer.uv[uvIndex * 2], uvLayer.uv[uvIndex * 2 + 1]);
+  }
+  #createFaces(vertex, model, { colorLayer, materialLayer, materials, useMaterial, uvLayers }) {
     const faces = [];
+    const faceTextures = [];
     const coloredVertices = [];
     const colors = [];
+    const texcoords = [];
     const materialColors = [];
+    const split = useMaterial || !!colorLayer || uvLayers.length > 0;
     let polygonIndex = 0;
     for (let i = 0; i < this.polygons.length;) {
       const polygon = [];
+      const materialIndex = useMaterial
+        ? this.#getMaterialIndex(polygonIndex, model, materialLayer, materials)
+        : -1;
       const materialColor = useMaterial
-        ? this.#getMaterialColor(polygonIndex, model, materialLayer, materials, materialColors)
+        ? this.#getMaterialColor(materialIndex, materials, materialColors)
         : undefined;
+      const material = useMaterial ? materials[materialIndex] : null;
+      const texture = material?.diffuseTexture || null;
+      // The texture names its UV set; otherwise the first UV layer is used.
+      const uvLayer = texture?.uvSet
+        ? uvLayers.find(layer => layer.name === texture.uvSet) || uvLayers[0]
+        : uvLayers[0];
+      const texturedMaterial = texture && uvLayer ? material : null;
       let incomplete = true
       while (incomplete){
         if (i >= this.polygons.length) {
@@ -699,22 +753,29 @@ class FBX_3D_mesh{
         if (index >= vertex.length) {
           throw new Error(`FBX polygon vertex index ${index} is out of range.`);
         }
-        if (materialColor || colorLayer) {
-          const color = materialColor || this.#getVertexColor(colorLayer, index, cornerIndex, polygonIndex);
+        if (split) {
+          const color = materialColor || (colorLayer
+            ? this.#getVertexColor(colorLayer, index, cornerIndex, polygonIndex)
+            : vec4(0.8, 0.8, 0.8, 1));
           polygon.push(coloredVertices.length);
           coloredVertices.push(vertex[index]);
           colors.push(color);
+          texcoords.push(uvLayer ? this.#getUV(uvLayer, index, cornerIndex, polygonIndex) : vec2(0, 0));
         } else {
           polygon.push(index);
         }
       }
-      faces.push(...triangulate([polygon]));
+      const triangles = triangulate([polygon]);
+      faces.push(...triangles);
+      for (let t = 0; t < triangles.length; t++) faceTextures.push(texturedMaterial);
       polygonIndex++;
     }
     return {
-      vertex: useMaterial || colorLayer ? coloredVertices : vertex,
-      colors: useMaterial || colorLayer ? colors : vertex.map(() => vec4(0.8, 0.8, 0.8, 1)),
-      faces
+      vertex: split ? coloredVertices : vertex,
+      colors: split ? colors : vertex.map(() => vec4(0.8, 0.8, 0.8, 1)),
+      texcoords: split ? texcoords : vertex.map(() => vec2(0, 0)),
+      faces,
+      faceTextures
     };
   }
   getMesh(faceOffset = 0) {
@@ -725,7 +786,9 @@ class FBX_3D_mesh{
     return {
       vertex: this.vertex,
       faces: faces,
-      colors: this.colors
+      colors: this.colors,
+      texcoords: this.texcoords,
+      faceTextures: this.faceTextures
     };
   }
   
@@ -734,13 +797,24 @@ class FBX_3D_mesh{
 class FBX_3D extends any3D {
   #modelVersion;
   #bindLocals = new Map();
+  /** @type {Map<string, {bindGroup: TextureBindGroup | null}>} */
+  #textures = new Map();
+  #textureRevision = 0;
+  /** @type {Map<string, ImageData | null>} */
+  #pixels = new Map();
+  /** Per overlay geometry: local vertex index -> UV of the nearest underlying surface vertex. */
+  #overlayUVs = new Map();
+  #drawGroups = [];
+  #sampler;
   /**
    * @param {GPUDevice} device 
    * @param {GPURenderPipeline} pipeline 
    * @param {FBX} fbx 
+   * @param {string} [textureBase] URL that texture file names are resolved against.
    */
-  constructor(device, pipeline, fbx) {
+  constructor(device, pipeline, fbx, textureBase = document.baseURI) {
     super(device, pipeline, [], [], []);
+    this.textureBase = textureBase;
     this.models = fbx.getModels();
     const matrix = flat => transpose(mat4(...flat));
     const links = new Map();
@@ -767,11 +841,14 @@ class FBX_3D extends any3D {
     const version = this.models.map(model => [
       model.id, model.parent?.id, model.properties.revision,
       ...model.materials.map(material => `${material.id}:${material.properties.revision}`)
-    ].join(":")).join("|");
+    ].join(":")).join("|") + `#${this.#textureRevision}`;
     if (version === this.#modelVersion) return;
     const vertex = [];
     const faces = [];
     const colors = [];
+    const texcoords = [];
+    const faceTextures = [];
+    const meshRanges = [];
     const bindWorld = new Map(), posedWorld = new Map(), boneMotion = new Map();
     for (const model of this.models) {
       if (!model.isVisible()) continue;
@@ -790,16 +867,207 @@ class FBX_3D extends any3D {
           }
         }
         const mesh = new FBX_3D_mesh(geometry, model, model.unitScale, clusters).getMesh(vertex.length);
+        meshRanges.push({ geometry, first: vertex.length, faceFirst: faces.length, faceCount: mesh.faces.length });
         vertex.push(...mesh.vertex);
         faces.push(...mesh.faces);
         colors.push(...mesh.colors);
+        texcoords.push(...mesh.texcoords);
+        faceTextures.push(...mesh.faceTextures);
       }
     }
+    const overlays = this.#findOverlayMaterials(faces, faceTextures, texcoords);
+    // Contiguous faces per loaded texture, so each range is one draw call with its bind group.
+    const byGroup = new Map([[null, []]]);
+    for (let i = 0; i < faces.length; i++) {
+      const material = faceTextures[i];
+      const overlay = material && overlays.has(material);
+      const bindGroup = material
+        ? this.#getTexture(overlay ? null : material.diffuseTexture, material.transparencyTexture || null).bindGroup
+        : null;
+      if (bindGroup && !overlay) {
+        // The texture replaces the material's diffuse color.
+        for (const index of faces[i]) colors[index] = vec4(1, 1, 1, 1);
+      }
+      if (!byGroup.has(bindGroup)) byGroup.set(bindGroup, []);
+      byGroup.get(bindGroup).push(faces[i]);
+    }
+    this.#colorOverlays(overlays, meshRanges, vertex, faces, faceTextures, texcoords, colors);
     this.vertexes = vertex;
-    this.faces = faces;
+    this.faces = [];
     this.colors = colors;
-    this.texcoords = vertex.map(point => vec2((point[0] + 4.0) / 8.0, (-point[2] - 1.0) / 20.0));
+    this.texcoords = texcoords;
+    this.#drawGroups = [];
+    for (const [bindGroup, groupFaces] of byGroup) {
+      this.#drawGroups.push({ bindGroup: bindGroup || this.getTextureBindGroup(), first: this.faces.length * 3, count: groupFaces.length * 3 });
+      this.faces.push(...groupFaces);
+    }
     this.#modelVersion = version;
+  }
+  getDrawGroups() {
+    return this.#drawGroups;
+  }
+  /** Frees GPU buffers and loaded textures once this model is no longer drawn. */
+  destroy() {
+    for (const name of ["positionBuffer", "colorBuffer", "texcoordBuffer"]) this[name]?.destroy();
+    for (const entry of this.#textures.values()) {
+      entry.texture?.memory?.destroy();
+      entry.texture?.textureFrom.Get()?.close?.();
+    }
+    this.#textures.clear();
+    this.#pixels.clear();
+    this.#overlayUVs.clear();
+  }
+  /** Image URLs to try: the stored relative path, then the file name in ./textures. */
+  #textureUrls(texture) {
+    const urls = [];
+    for (const path of [texture.relativeFilename, texture.fileName]) {
+      if (!path) continue;
+      const normalized = path.replace(/\\/g, "/");
+      // Absolute paths point at the author's machine; only their file name is useful.
+      if (!/^([a-z]:)?\//i.test(normalized)) urls.push(normalized);
+      const fileName = normalized.split("/").pop();
+      if (/\.[a-z0-9]+$/i.test(fileName)) urls.push(`textures/${fileName}`);
+    }
+    return [...new Set(urls)].map(url => new URL(url, this.textureBase).href);
+  }
+  #getTexture(diffuse, mask) {
+    const key = `${diffuse ? this.#sourceKey(diffuse) : "white"}${mask ? `#mask:${this.#sourceKey(mask)}` : ""}`;
+    let entry = this.#textures.get(key);
+    if (entry) return entry;
+    entry = { bindGroup: null };
+    this.#textures.set(key, entry);
+    this.#loadMaterialImage(diffuse, mask).then(image => {
+      if (this.#textures.get(key) !== entry) {
+        image.close?.();
+        return;
+      }
+      this.#sampler ??= new TextureSampler(this.device, "repeat", "repeat", "linear", "linear", "linear", 1);
+      entry.texture = new Texture(this.device, image, true);
+      const view = new TextureView(this.device, entry.texture);
+      entry.bindGroup = new TextureBindGroup(this.device, this.pipeline, this.getTextureBindGroup().getBuffer(), this.#sampler, view);
+      this.#textureRevision++;
+    }).catch(error => {
+      console.warn(`FBX texture ${(diffuse || mask).name} unavailable; using the material color.`, error);
+    });
+    return entry;
+  }
+  #sourceKey(texture) {
+    return texture.content ? `embedded:${texture.id}` : this.#textureUrls(texture).join("|");
+  }
+  /**
+   * Masked materials whose UVs tile outside [0,1] (e.g. fur cards) use the mask's own layout,
+   * so their diffuse atlas cannot be sampled with those UVs.
+   */
+  #findOverlayMaterials(faces, faceTextures, texcoords) {
+    const overlays = new Set();
+    const outside = value => value < -0.01 || value > 1.01;
+    for (let i = 0; i < faces.length; i++) {
+      const material = faceTextures[i];
+      if (!material?.transparencyTexture || overlays.has(material)) continue;
+      if (faces[i].some(index => outside(texcoords[index][0]) || outside(texcoords[index][1]))) overlays.add(material);
+    }
+    return overlays;
+  }
+  /**
+   * Colors each overlay vertex from its diffuse image at the UV of the nearest surface
+   * that uses the same image normally, so the cards match the skin they grow from.
+   */
+  #colorOverlays(overlays, meshRanges, vertex, faces, faceTextures, texcoords, colors) {
+    if (!overlays.size) return;
+    const anchors = new Map();
+    for (let i = 0; i < faces.length; i++) {
+      const material = faceTextures[i];
+      if (!material || overlays.has(material)) continue;
+      const key = this.#sourceKey(material.diffuseTexture);
+      if (!anchors.has(key)) anchors.set(key, new Set());
+      for (const index of faces[i]) anchors.get(key).add(index);
+    }
+    for (const { geometry, first, faceFirst, faceCount } of meshRanges) {
+      for (let f = faceFirst; f < faceFirst + faceCount; f++) {
+        const material = faceTextures[f];
+        if (!overlays.has(material)) continue;
+        const key = this.#sourceKey(material.diffuseTexture);
+        const pixels = this.#getPixels(material.diffuseTexture, key);
+        const surface = anchors.get(key);
+        if (!pixels || !surface) continue;
+        const cacheKey = `${geometry.id}:${key}`;
+        let nearest = this.#overlayUVs.get(cacheKey);
+        if (!nearest) this.#overlayUVs.set(cacheKey, nearest = new Map());
+        for (const index of faces[f]) {
+          const local = index - first;
+          if (!nearest.has(local)) nearest.set(local, this.#nearestUV(vertex[index], surface, vertex, texcoords));
+          colors[index] = this.#samplePixels(pixels, nearest.get(local));
+        }
+      }
+    }
+  }
+  #nearestUV(point, surface, vertex, texcoords) {
+    let best = Infinity, uv = vec2(0, 0);
+    for (const index of surface) {
+      const p = vertex[index];
+      const d = (p[0] - point[0]) ** 2 + (p[1] - point[1]) ** 2 + (p[2] - point[2]) ** 2;
+      if (d < best) {
+        best = d;
+        uv = texcoords[index];
+      }
+    }
+    return uv;
+  }
+  #samplePixels({ width, height, data }, uv) {
+    const wrap = (value, size) => ((Math.floor(value * size) % size) + size) % size;
+    // Images are uploaded flipped, so v = 0 is the bottom row.
+    const offset = (wrap(1 - uv[1], height) * width + wrap(uv[0], width)) * 4;
+    return vec4(data[offset] / 255, data[offset + 1] / 255, data[offset + 2] / 255, 1);
+  }
+  /** CPU copy of a diffuse image; null until it has loaded. */
+  #getPixels(texture, key) {
+    if (this.#pixels.has(key)) return this.#pixels.get(key);
+    this.#pixels.set(key, null);
+    this.#loadImage(texture).then(image => {
+      const context = new OffscreenCanvas(image.width, image.height).getContext("2d");
+      context.drawImage(image, 0, 0);
+      image.close();
+      this.#pixels.set(key, context.getImageData(0, 0, context.canvas.width, context.canvas.height));
+      this.#textureRevision++;
+    }).catch(() => {});
+    return null;
+  }
+  /** Diffuse image (white when absent), with alpha from the transparency mask when that loads (white = transparent). */
+  async #loadMaterialImage(diffuse, mask) {
+    const color = diffuse ? await this.#loadImage(diffuse) : null;
+    if (!mask) return color;
+    let maskImage;
+    try {
+      maskImage = await this.#loadImage(mask);
+    } catch (error) {
+      if (!color) throw error;
+      console.warn(`FBX transparency texture ${mask.name} unavailable; drawing opaque.`, error);
+      return color;
+    }
+    const { width, height } = color || maskImage;
+    const read = image => {
+      const context = new OffscreenCanvas(width, height).getContext("2d");
+      context.drawImage(image, 0, 0, width, height);
+      image.close();
+      return context.getImageData(0, 0, width, height);
+    };
+    const alpha = read(maskImage).data;
+    const pixels = color ? read(color) : new ImageData(width, height);
+    if (!color) pixels.data.fill(255);
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      pixels.data[i + 3] = 255 - Math.round(0.299 * alpha[i] + 0.587 * alpha[i + 1] + 0.114 * alpha[i + 2]);
+    }
+    // ImageData keeps straight alpha, so hidden texels keep their color for filtering.
+    return pixels;
+  }
+  async #loadImage(texture) {
+    if (texture.content) return createImageBitmap(new Blob([texture.content]));
+    const urls = this.#textureUrls(texture);
+    for (const url of urls) {
+      const response = await fetch(url).catch(() => null);
+      if (response?.ok) return createImageBitmap(await response.blob());
+    }
+    throw new Error(`No image found at ${urls.join(", ") || "(no file name)"}.`);
   }
   drawTo(pass, pipeline) {
     this.updateModels();
