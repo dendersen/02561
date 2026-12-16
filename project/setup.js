@@ -94,7 +94,16 @@ function projectTrackball(position, canvas) {
   return normalize(vec3(x, y, z));
 }
 
-function quarternionFunc(event, canvas, speed){
+function screenMovement(event, canvas) {
+  const bounds = canvas.getBoundingClientRect();
+  return vec3(
+    2 * (event.position[0] - event.memory.previous[0]) / bounds.height,
+    -2 * (event.position[1] - event.memory.previous[1]) / bounds.height,
+    0
+  );
+}
+
+function quarternionFunc(event, canvas, speed) {
   const state = event.memory;
   let dist = state.distance;
   if (typeof(dist) === 'undefined')
@@ -127,7 +136,7 @@ function quarternionFunc(event, canvas, speed){
   return state.orientation.apply(vec3(0, 0, dist));
 }
 
-function movementFunc(event, canvas, speed){
+function movementFunc(event, canvas, speed) {
   const state = event.memory;
   if ((typeof(state.ignore) !== 'undefined' && state.ignore.Get() != "move")){
     state.previous = null;
@@ -138,20 +147,14 @@ function movementFunc(event, canvas, speed){
     return state.position;
   }
   if (state.previous !== null && !event.clicked) {
-    const bounds = canvas.getBoundingClientRect();
-    const screenMovement = vec3(
-      2 * (event.position[0] - state.previous[0]) / bounds.height,
-      -2 * (event.position[1] - state.previous[1]) / bounds.height,
-      0
-    );
-    const worldMovement = state.orientation.apply(screenMovement);
+    const worldMovement = state.orientation.apply(screenMovement(event, canvas));
     state.position = subtract(state.position, scale(speed.Get() / 50, worldMovement));
   }
   state.previous = vec2(event.position);
   return state.position;
 }
 
-function dollyFunc(event, canvas, speed){
+function dollyFunc(event, canvas, speed) {
   const state = event.memory;
   if ((typeof(state.ignore) !== 'undefined' && state.ignore.Get() != "dolly")){
     state.previous = null;
@@ -162,13 +165,8 @@ function dollyFunc(event, canvas, speed){
     return state.distance;
   }
   if (state.previous !== null && !event.clicked) {
-    const bounds = canvas.getBoundingClientRect();
-    const screenMovement = vec3(
-      2 * (event.position[0] - state.previous[0]) / bounds.height,
-      -2 * (event.position[1] - state.previous[1]) / bounds.height,
-      0
-    );
-    state.distance += speed.Get() / 50 * screenMovement[1];
+    const movement = screenMovement(event, canvas);
+    state.distance += speed.Get() / 50 * movement[1];
   }
   state.previous = vec2(event.position);
   let dist = state.distance;
@@ -179,7 +177,7 @@ function dollyFunc(event, canvas, speed){
   return dist;
 }
 
-async function setupCamera(){
+async function setupCamera() {
   const ignore = new DropDown(
     ["move", "rotate", "dolly"],
     "rotate",
@@ -206,37 +204,28 @@ async function setupCamera(){
   );
   
   const scrollSpeed = new Slider(0, 10, 3, 0.01, true, "scroll sensitivity");
-  camera = new Camera(
-    cameraEye,
-    cameraDirection,
-    cameraUp,
-    new Projector(true, new MouseEvent(
-      canvas.id,
-      event => {
-        let p = event.memory.fov;
-        p -= event.scrollUp * scrollSpeed.Get() / 100;
-        p += event.scrollDown * scrollSpeed.Get() / 100;
-        if (p > 179)
-          p = 179;
-        if (p < 1)
-          p = 1;
-        if (event.memory.fov != p) {
-        }
-        event.memory.fov = p;
-        return p;
-      },
-      false,
-      {fov: 45}
-    ),
-    canvas.width / canvas.height,
-    0.1, 10),
-    new MouseEvent(
-      canvas.id,
-      event => movementFunc(event, canvas, speed),
-      false,
-      {orientation,position: vec3(0, 0, 0), previous: null, ignore}
-    )
+  const fieldOfView = new MouseEvent(
+    canvas.id,
+    event => {
+      let fov = event.memory.fov;
+      fov -= event.scrollUp * scrollSpeed.Get() / 100;
+      fov += event.scrollDown * scrollSpeed.Get() / 100;
+      if (fov > 179) fov = 179;
+      if (fov < 1) fov = 1;
+      event.memory.fov = fov;
+      return fov;
+    },
+    false,
+    { fov: 45 }
   );
+  const projector = new Projector(true, fieldOfView, canvas.width / canvas.height, 0.1, 10);
+  const movement = new MouseEvent(
+    canvas.id,
+    event => movementFunc(event, canvas, speed),
+    false,
+    { orientation, position: vec3(0, 0, 0), previous: null, ignore }
+  );
+  camera = new Camera(cameraEye, cameraDirection, cameraUp, projector, movement);
   return camera;
 }
 
@@ -290,6 +279,13 @@ function getBoneLimits(bone, defaults) {
   return { translation: read("Translation"), rotation: read("Rotation") };
 }
 
+/** @param {FBX_model} model */
+function modelDepth(model) {
+  let depth = 0;
+  for (let parent = model.parent; parent; parent = parent.parent) depth++;
+  return depth;
+}
+
 /** @param {FBX} fbx */
 function getModelBoneLimits(fbx) {
   const modelDefinition = fbx.nodes.Definitions?.nodes.ObjectType?.find(node =>
@@ -297,17 +293,12 @@ function getModelBoneLimits(fbx) {
   const template = modelDefinition?.nodes.PropertyTemplate?.find(node =>
     node.properties[0]?.value === "FbxNode");
   const defaults = new FBX_properties(template?.nodes.Properties70 ? unfold("Properties70", template) : []);
-  const depth = bone => {
-    let result = 0;
-    for (let parent = bone.parent; parent; parent = parent.parent) result++;
-    return result;
-  };
   return fbx.getModels().filter(model => model.isBone).map(bone => {
     const limits = getBoneLimits(bone, defaults);
     const hasLimits = [...limits.translation, ...limits.rotation].some(limit =>
       limit.min !== null || limit.max !== null);
     return { bone, limits, hasLimits };
-  }).sort((a, b) => depth(a.bone) - depth(b.bone));
+  }).sort((a, b) => modelDepth(a.bone) - modelDepth(b.bone));
 }
 
 /** Edit a bone's absolute local translation (FBX units) and Euler rotation (degrees). */
@@ -579,15 +570,39 @@ function createModelControls(fbx, deformers, bones, pauseButton = null) {
   const poseNames = poses.map(pose => pose.name);
   // The model starts in the transforms stored in the file, which can differ from every pose.
   savedPoses.set(fbx, { [ORIGINAL_POSE]: snapshotBones(fbx) });
-  const drop = new DropDown([ORIGINAL_POSE, ...poseNames, CUSTOM_POSE], ORIGINAL_POSE, "select pose");
+  const poseDrop = new DropDown([ORIGINAL_POSE, ...poseNames, CUSTOM_POSE], ORIGINAL_POSE, "select pose");
   // Nothing has been customized yet; boneUpdate enables it after the first slider edit.
-  drop.input.querySelector(`option[value="${CUSTOM_POSE}"]`).disabled = true;
+  poseDrop.input.querySelector(`option[value="${CUSTOM_POSE}"]`).disabled = true;
   const clips = fbx.getAnimations();
   const animationDrop = new DropDown(["None", ...clips.map((_, index) => String(index))], "None", "select animation");
   clips.forEach((clip, index) => { animationDrop.input.options[index + 1].textContent = clip.name; });
   animationDrop.input.disabled = clips.length === 0;
   bones ??= getModelBoneLimits(fbx);
   const controllers = bones.map(({ bone, limits }) => new BoneControll(bone, limits));
+  const animation = createAnimationControls(clips, animationDrop, controllers, pauseButton);
+  for (const controller of controllers) {
+    const update = () => {
+      animation.pauseIfPlaying();
+      boneUpdate([controller], poseDrop, fbx);
+    };
+    for (const slider of [...controller.translation, ...controller.rotation]) {
+      slider.input.addEventListener("input", update);
+    }
+  }
+  poseDrop.input.addEventListener("change", () => {
+    animation.clear();
+    boneUpdate(controllers, poseDrop, fbx);
+  });
+  return { update: animation.update, dispose: animation.dispose };
+}
+
+/**
+ * @param {FBX_animation[]} clips
+ * @param {DropDown} animationDrop
+ * @param {BoneControll[]} controllers
+ * @param {HTMLButtonElement | null} pauseButton
+ */
+function createAnimationControls(clips, animationDrop, controllers, pauseButton) {
   let clip = null;
   let paused = false;
   let elapsed = 0;
@@ -650,20 +665,11 @@ function createModelControls(fbx, deformers, bones, pauseButton = null) {
     for (const controller of controllers) controller.setAnimationRanges(ranges.get(controller.bone) ?? null);
     apply(clip.startTime ?? 0);
   });
-  for (const controller of controllers) {
-    const update = () => {
-      if (clip && !paused) pause();
-      boneUpdate([controller], drop, fbx);
-    };
-    for (const slider of [...controller.translation, ...controller.rotation]) {
-      slider.input.addEventListener("input", update);
-    }
-  }
-  drop.input.addEventListener("change", () => {
-    clearAnimation();
-    boneUpdate(controllers, drop, fbx);
-  });
   return {
+    clear: clearAnimation,
+    pauseIfPlaying() {
+      if (clip && !paused) pause();
+    },
     update(timestamp) {
       if (clip && !paused) {
         if (lastTime !== null) elapsed += Math.max(0, timestamp - lastTime) / 1000;
@@ -698,17 +704,17 @@ function boneUpdate(controllers, dropDown, fbx) {
     }
     for (const controller of controllers) controller.setSliders();
     dropDown.updated = false;
-  } else {
-    const edited = controllers.map(controller => controller.updateBone()).some(Boolean);
-    if (!edited) return;
-    // Remember every bone, so switching to a pose and back to "custom" restores this edit.
-    const saved = savedPoses.get(fbx) ?? {};
-    saved[CUSTOM_POSE] = snapshotBones(fbx);
-    savedPoses.set(fbx, saved);
-    const option = dropDown.input.querySelector(`option[value="${CUSTOM_POSE}"]`);
-    if (option) option.disabled = false;
-    dropDown.input.value = CUSTOM_POSE;
+    return;
   }
+  const edited = controllers.map(controller => controller.updateBone()).some(Boolean);
+  if (!edited) return;
+  // Remember every bone, so switching to a pose and back to "custom" restores this edit.
+  const saved = savedPoses.get(fbx) ?? {};
+  saved[CUSTOM_POSE] = snapshotBones(fbx);
+  savedPoses.set(fbx, saved);
+  const option = dropDown.input.querySelector(`option[value="${CUSTOM_POSE}"]`);
+  if (option) option.disabled = false;
+  dropDown.input.value = CUSTOM_POSE;
 }
 
 /** Dropdown value for the file's loaded transforms; real pose values always carry FBX's "\0\x01Pose" suffix. */
@@ -741,10 +747,9 @@ function setPose(fbx, newPose){
   const find = key => bones.flatMap(bone => bone[key]).find(pose => pose.name === name);
   const pose = find("restPoses") ?? find("bindPoses");
   if (!pose) throw new Error(`FBX pose ${name} does not exist.`);
-  const depth = model => model.parent ? depth(model.parent) + 1 : 0;
   const matrix = flat => transpose(mat4(...flat));
   // Parents first, so global pose matrices are made local against the already-posed parent.
-  for (const bone of bones.sort((first, second) => depth(first) - depth(second))) {
+  for (const bone of bones.sort((first, second) => modelDepth(first) - modelDepth(second))) {
     const flat = pose.getMatrix(bone);
     if (!flat) continue;
     const isLocal = pose instanceof FBX_restPose && pose.isLocal(bone);

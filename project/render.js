@@ -14,6 +14,19 @@ function StopRender() {
   __RENDER__ = false;
 }
 
+function getDepthTexture(device, canvas) {
+  if (__depthTexture__ === undefined ||
+      __depthTexture__.width !== canvas.width || __depthTexture__.height !== canvas.height) {
+    if (__depthTexture__) __depthTexture__.destroy();
+    __depthTexture__ = device.createTexture({
+      size: [canvas.width, canvas.height, 1],
+      format: "depth24plus",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
+  return __depthTexture__;
+}
+
 /**
  * Render a frame using the given GPU device, context, and pipeline.
  * @param {GPUDevice} device 
@@ -27,20 +40,7 @@ function StopRender() {
 function __render(device, context, pipeline, timestamp, objects, camera, update) {
   update?.(timestamp);
   const encoder = device.createCommandEncoder();
-  if (
-    __depthTexture__ === undefined ||
-    __depthTexture__.width !== context.canvas.width ||
-    __depthTexture__.height !== context.canvas.height
-  ) {
-    if (__depthTexture__) {
-      __depthTexture__.destroy();
-    }
-    __depthTexture__ = device.createTexture({
-      size: [context.canvas.width, context.canvas.height, 1],
-      format: "depth24plus",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-  }
+  const depthTexture = getDepthTexture(device, context.canvas);
   const pass = encoder.beginRenderPass({
     colorAttachments: [{
       view: context.getCurrentTexture().createView(),
@@ -49,23 +49,22 @@ function __render(device, context, pipeline, timestamp, objects, camera, update)
       clearValue: canvasColor,
     }],
     depthStencilAttachment: {
-      view: __depthTexture__.createView(),
+      view: depthTexture.createView(),
       depthClearValue: 1,
       depthLoadOp: "clear",
       depthStoreOp: "store",
     },
   });
   const cameraMvp = camera.Get();
-  for (let i = 0; i < objects.length; i++) {
-    const drawable = objects[i];
+  for (const drawable of objects) {
     device.queue.writeBuffer(drawable.getTextureBindGroup().getBuffer(), 0, cameraMvp);
     drawable.drawTo(pass, pipeline);
   }
   pass.end();
   device.queue.submit([encoder.finish()]);
-  if (__RENDER__){
+  if (__RENDER__) {
     requestAnimationFrame(ts => __render(device, context, pipeline, ts, objects, camera, update));
-  }else{
+  } else {
     console.log("Render finished.");
   }
 }
