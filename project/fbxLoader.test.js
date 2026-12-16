@@ -500,13 +500,56 @@ function runFBXAnimationTests() {
   if (weightedBone.transform.translation.join(",") !== "1,3.5,0") {
     throw new Error("Muted animation layers must not change model properties")
   }
-  const additive = createFBXAnimationFixture().getAnimations()[0]
-  additive.layers = [additive.layers[1]]
-  let additiveFailed = false
-  try { additive.apply(0) } catch (error) {
-    additiveFailed = error.message.includes("Unsupported FBX animation layer")
+  return { passed: true }
+}
+
+function runFBXAnimationBlendModeTests() {
+  const cases = [
+    [0, [[0, 14, 0.2], [25, 15.5, 0.4], [100, 20, 1]]],
+    [1, [[0, 6, 0.8], [25, 6, 0.8], [100, 6, 0.8]]],
+    [2, [[0, 14, 0.2], [25, 12, 0.35], [100, 6, 0.8]]]
+  ]
+  for (const [mode, samples] of cases) {
+    for (const [weight, x, visibility] of samples) {
+      const fbx = createFBXAnimationFixture()
+      const clip = fbx.getAnimations()[0]
+      const bone = fbx.getModels().find(model => model.id === 3n)
+      const mesh = fbx.getModels().find(model => model.id === 2n)
+      bone.transform.setTranslation(10, 20, 30)
+      mesh.properties.set("Visibility", 0.2)
+      const [base, overlay] = clip.layers
+      base.properties.set("Weight", 50)
+      const translation = base.channels[0]
+      translation.curves.clear()
+      translation.properties.set("d|X", 8).set("d|Y", 4).set("d|Z", 2)
+      const gesture = new FBX_animationChannel({
+        properties: [new FBX_propertyPrimitive("test", 99n), new FBX_propertyPrimitive("test", "gesture")],
+        nodes: {}
+      })
+      gesture.targets = [{ id: bone.id, model: bone, property: "Lcl Translation", type: "Model" }]
+      gesture.properties.set("d|X", 6)
+      overlay.channels.push(gesture)
+      overlay.channels[0].curves.clear()
+      overlay.channels[0].properties.set("d|Visibility", 0.8)
+      overlay.properties.set("BlendMode", mode).set("Weight", weight)
+      clip.apply(0).apply(0)
+      if (bone.transform.translation.some((value, axis) => Math.abs(value - [x, 22, 31][axis]) > 1e-8) ||
+          Math.abs(mesh.properties.get("Visibility") - visibility) > 1e-8) {
+        throw new Error(`Blend mode ${mode} at weight ${weight} must blend vectors and scalars without accumulating samples`)
+      }
+      overlay.properties.set("Mute", true)
+      clip.apply(0)
+      if (bone.transform.translation.join(",") !== "14,22,31") {
+        throw new Error("Muting an overlay must leave the evaluated lower layer unchanged")
+      }
+      overlay.properties.set("Mute", false).set("BlendMode", 3)
+      let failed = false
+      try { clip.apply(0) } catch (error) {
+        failed = error.message.includes("Unsupported FBX animation layer")
+      }
+      if (!failed) throw new Error("Unknown animation blend modes must still be rejected")
+    }
   }
-  if (!additiveFailed) throw new Error("Unsupported additive animation layers must be reported")
   return { passed: true }
 }
 

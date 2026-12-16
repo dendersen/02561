@@ -14,7 +14,7 @@
     <style>
       #workspace {
         display: grid;
-        grid-template-columns: minmax(240px, 1fr) 512px;
+        grid-template-columns: minmax(240px, 1fr) var(--canvas-size, 512px);
         align-items: start;
         gap: 16px;
       }
@@ -33,6 +33,55 @@
       }
       .bone-span {
         width: 5rem;
+      }
+      .bone-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+        gap: 12px;
+      }
+      .bone-controls {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) min(35%, 130px);
+        align-items: center;
+        gap: 12px;
+        padding: 12px;
+        border: 1px solid #9aa8b8;
+        border-radius: 4px;
+      }
+      .bone-controls h3 {
+        grid-column: 1 / -1;
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      .bone-sliders {
+        display: grid;
+        grid-template-columns: max-content minmax(0, 1fr) max-content;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+      }
+      .bone-sliders br {
+        display: none;
+      }
+      .bone-sliders input[type="range"] {
+        width: 100%;
+        min-width: 0;
+        margin: 0;
+      }
+      .bone-sliders > span {
+        white-space: nowrap;
+      }
+      .bone-sliders .bone-span {
+        width: 3rem;
+      }
+      .bone-preview {
+        justify-self: end;
+        width: 100%;
+      }
+      .bone-preview canvas {
+        box-sizing: border-box;
+        width: 100%;
+        height: auto;
       }
       .bone-rotation {
         vertical-align: middle;

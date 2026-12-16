@@ -230,23 +230,45 @@ async function setupCamera() {
   return camera;
 }
 
-/** @param {HTMLCanvasElement} canvas */
-function setupResolution(canvas) {
-  const width = canvas.width;
-  const height = canvas.height;
+/**
+ * Set the square canvas size in CSS pixels and scale its drawing-buffer resolution.
+ * @param {HTMLCanvasElement} canvas
+ * @param {number} [maxDimension] Maximum drawing-buffer dimension supported by the GPU.
+ */
+function setupResolution(canvas, maxDimension = Infinity) {
+  const size = document.createElement("input");
+  size.type = "number";
+  size.min = "1";
+  size.step = "1";
+  size.value = canvas.width;
+  size.setAttribute("aria-label", "canvas size (px)");
+  new DocItem(size, "canvas size (px)");
   const slider = new Slider(25, 200, 100, 1, true, "resolution scale (%)");
   slider.input.setAttribute("aria-label", "resolution scale (%)");
   const output = document.createElement("output");
   output.textContent = "100%";
   slider.input.insertAdjacentElement("afterend", output);
-  slider.input.addEventListener("input", () => {
+  const resize = () => {
+    const pixels = size.valueAsNumber;
     const scale = slider.Get() / 100;
-    const scaledWidth = Math.max(1, Math.round(width * scale));
-    const scaledHeight = Math.max(1, Math.round(height * scale));
-    if (canvas.width !== scaledWidth) canvas.width = scaledWidth;
-    if (canvas.height !== scaledHeight) canvas.height = scaledHeight;
+    const resolution = Math.max(1, Math.round(pixels * scale));
+    if (!Number.isSafeInteger(pixels) || pixels < 1 || !Number.isSafeInteger(resolution) ||
+        resolution > maxDimension) {
+      size.setCustomValidity("Enter a positive whole pixel size within the GPU resolution limit at this scale.");
+      size.reportValidity();
+      return;
+    }
+    size.setCustomValidity("");
+    canvas.style.width = canvas.style.height = `${pixels}px`;
+    canvas.closest("#workspace")?.style.setProperty("--canvas-size", `${pixels}px`);
+    if (canvas.width !== resolution) canvas.width = resolution;
+    if (canvas.height !== resolution) canvas.height = resolution;
     output.textContent = `${slider.Get()}%`;
-  });
+  };
+  size.addEventListener("input", () => size.setCustomValidity(""));
+  size.addEventListener("change", resize);
+  slider.input.addEventListener("input", resize);
+  resize();
   return slider;
 }
 
@@ -287,19 +309,26 @@ function modelDepth(model) {
   return depth;
 }
 
-/** @param {FBX} fbx */
+/** Return bone limits ordered by total descendant bones, most first. @param {FBX} fbx */
 function getModelBoneLimits(fbx) {
   const modelDefinition = fbx.nodes.Definitions?.nodes.ObjectType?.find(node =>
     node.properties[0]?.value === "Model");
   const template = modelDefinition?.nodes.PropertyTemplate?.find(node =>
     node.properties[0]?.value === "FbxNode");
   const defaults = new FBX_properties(template?.nodes.Properties70 ? unfold("Properties70", template) : []);
-  return fbx.getModels().filter(model => model.isBone).map(bone => {
+  const bones = fbx.getModels().filter(model => model.isBone);
+  const descendants = new Map(bones.map(bone => [bone, 0]));
+  for (const bone of bones) {
+    for (let parent = bone.parent; parent; parent = parent.parent) {
+      if (descendants.has(parent)) descendants.set(parent, descendants.get(parent) + 1);
+    }
+  }
+  return bones.map(bone => {
     const limits = getBoneLimits(bone, defaults);
     const hasLimits = [...limits.translation, ...limits.rotation].some(limit =>
       limit.min !== null || limit.max !== null);
     return { bone, limits, hasLimits };
-  }).sort((a, b) => modelDepth(a.bone) - modelDepth(b.bone));
+  }).sort((a, b) => descendants.get(b.bone) - descendants.get(a.bone));
 }
 
 /** Draw the local rotation as an orthographic cube, with the positive Z face in front. */
@@ -338,16 +367,18 @@ function drawRotationCube(canvas, matrix) {
   context.restore();
 }
 
-/** Edit a bone's absolute local translation (FBX units) and rotation. */
+/** Edit local or world-space bone transforms; stored FBX transforms remain local. */
 class BoneControll{
   /** @param {FBX_model} bone @param {ReturnType<typeof getBoneLimits>} [limits] */
   constructor(bone, limits = getBoneLimits(bone, new FBX_properties())){
     this.bone = bone;
     this.limits = limits;
+    this.displayMode = "individual";
     this.spans = new Map();
-    this.translation = Array.from("XYZ", axis => {
-      const name = `${bone.name} ${axis}`;
-      const slider = new Slider(-1, 1, 0, "any", true, name);
+    const sliders = label => Array.from("XYZ", axis => {
+      const name = `${bone.name} ${label}${axis}`;
+      const slider = new Slider(-1, 1, 0, "any", true, `${label ? "R" : "T"} ${axis.toLowerCase()}`);
+      slider.input.setAttribute("aria-label", name);
       const span = document.createElement("input");
       span.type = "number";
       span.min = "0";
@@ -362,6 +393,7 @@ class BoneControll{
       this.spans.set(slider, state);
       span.addEventListener("input", () => span.setCustomValidity(""));
       span.addEventListener("change", () => {
+        const state = this.spans.get(slider);
         const halfSpan = span.valueAsNumber;
         const center = Number(slider.input.min) / 2 + Number(slider.input.max) / 2;
         const min = center - halfSpan;
@@ -383,13 +415,37 @@ class BoneControll{
       });
       return slider;
     });
+    this.translation = sliders("");
+    this.rotationSliders = sliders("Rot ");
+    this.rangeStates = {
+      individual: this.spans,
+      hierarchal: new Map(Array.from(this.spans, ([slider, state]) =>
+        [slider, { ...state, fallback: null, override: null, animation: null }]))
+    };
     this.rotation = document.createElement("canvas");
     this.rotation.width = this.rotation.height = 128;
     this.rotation.className = "bone-rotation";
     this.rotation.tabIndex = 0;
     this.rotation.setAttribute("role", "group");
     this.rotation.setAttribute("aria-label", `${bone.name} rotation; drag or use arrow keys to rotate`);
-    new DocItem(this.rotation, `${bone.name} rotation`);
+    const rotationDoc = new DocItem(this.rotation, `${bone.name} rotation`);
+    const group = document.createElement("div");
+    group.className = "bone-controls";
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", bone.name);
+    this.element = group;
+    const header = document.createElement("h3");
+    header.textContent = bone.name;
+    const sliderColumn = document.createElement("div");
+    sliderColumn.className = "bone-sliders";
+    const preview = document.createElement("div");
+    preview.className = "bone-preview";
+    this.translation[0].doc.name.before(group);
+    while (group.nextSibling !== rotationDoc.name) sliderColumn.append(group.nextSibling);
+    this.rotation.nextSibling.remove();
+    rotationDoc.name.remove();
+    preview.append(this.rotation);
+    group.append(header, sliderColumn, preview);
     const state = { orientation: new Quaternion(), incremental: new Quaternion(), previous: null };
     const speed = { Get: () => 50 };
     let pointer = null;
@@ -400,21 +456,14 @@ class BoneControll{
       }, this.rotation, speed);
       if (event.type === "pointerdown") return;
       const delta = new Quaternion(state.incremental).invert().get_mat4();
-      const previous = this.bone.transform.rotation;
+      const displayed = this.getDisplayTransform();
+      const previous = displayed.rotation;
       const scratch = new FBX_transform(new FBX_properties([
         ["RotationOrder", "", "", "", this.bone.properties.get("RotationOrder", 0)]
       ]));
-      scratch.setLocalRotationMatrix(mult(delta, this.bone.transform.getLocalRotationMatrix()));
-      const order = ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX"][this.bone.properties.get("RotationOrder", 0)];
-      const middle = "XYZ".indexOf(order[1]);
-      const alternate = scratch.rotation.map((angle, axis) => axis === middle ? 180 - angle : angle + 180);
-      const closest = angles => angles.map((angle, axis) =>
-        angle + 360 * Math.round((previous[axis] - angle) / 360));
-      const candidates = [closest(scratch.rotation), closest(alternate)];
-      candidates.sort((a, b) => a.reduce((sum, value, axis) => sum + (value - previous[axis]) ** 2, 0) -
-        b.reduce((sum, value, axis) => sum + (value - previous[axis]) ** 2, 0));
-      this.pendingRotation = candidates[0].map((value, axis) => {
-        const { min, max } = this.limits.rotation[axis];
+      scratch.setLocalRotationMatrix(mult(delta, displayed.getLocalRotationMatrix()));
+      this.pendingRotation = this.nearestRotation(scratch.rotation, previous).map((value, axis) => {
+        const { min, max } = this.displayMode === "individual" ? this.limits.rotation[axis] : { min: null, max: null };
         return Math.max(Math.min(previous[axis], min ?? -Infinity),
           Math.min(Math.max(previous[axis], max ?? Infinity), value));
       });
@@ -453,6 +502,50 @@ class BoneControll{
     });
     this.setSliders();
   }
+  nearestRotation(rotation, previous) {
+    const order = ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX"][this.bone.properties.get("RotationOrder", 0)];
+    const middle = "XYZ".indexOf(order[1]);
+    const alternate = rotation.map((angle, axis) => axis === middle ? 180 - angle : angle + 180);
+    const closest = angles => angles.map((angle, axis) =>
+      angle + 360 * Math.round((previous[axis] - angle) / 360));
+    const candidates = [closest(rotation), closest(alternate)];
+    candidates.sort((a, b) => a.reduce((sum, value, axis) => sum + (value - previous[axis]) ** 2, 0) -
+      b.reduce((sum, value, axis) => sum + (value - previous[axis]) ** 2, 0));
+    return candidates[0];
+  }
+  /** Compose authored orientations separately from scale, which may introduce inherited shear. */
+  getWorldRotationMatrix(model = this.bone) {
+    if (!model) return mat4();
+    const properties = new FBX_properties();
+    for (const name of ["Lcl Rotation", "PreRotation", "PostRotation", "RotationOrder"]) {
+      const value = model.properties.get(name);
+      if (value !== undefined) properties.set(name, value);
+    }
+    const rotation = new FBX_transform(properties).getMatrix();
+    return mult(this.getWorldRotationMatrix(model.parent), rotation);
+  }
+  getDisplayTransform() {
+    if (this.displayMode === "individual") return this.bone.transform;
+    const transform = new FBX_transform(new FBX_properties([
+      ["RotationOrder", "", "", "", this.bone.properties.get("RotationOrder", 0)]
+    ]));
+    const matrix = this.bone.getWorldMatrix();
+    transform.setTranslation([matrix[0][3], matrix[1][3], matrix[2][3]]);
+    transform.setLocalRotationMatrix(this.getWorldRotationMatrix());
+    return transform;
+  }
+  setDisplayMode(mode) {
+    this.displayMode = mode;
+    this.spans = this.rangeStates[mode];
+    this.setSliders();
+  }
+  getDisplayRevision() {
+    const revisions = [];
+    for (let model = this.bone; model; model = this.displayMode === "hierarchal" ? model.parent : null) {
+      revisions.push(`${model.id}:${model.properties.revision}`);
+    }
+    return `${this.displayMode}:${revisions.join("/")}`;
+  }
   setSliders(){
     const sync = (sliders, values, limits, halfSpan) => sliders.forEach((slider, axis) => {
       const value = values[axis];
@@ -474,22 +567,30 @@ class BoneControll{
       state.input.value = Number(slider.input.max) / 2 - Number(slider.input.min) / 2;
       state.input.setCustomValidity("");
     });
-    const { translation } = this.bone.transform;
+    const displayed = this.getDisplayTransform();
+    const { translation, rotation } = displayed;
+    const limits = this.displayMode === "individual" ? this.limits : {
+      translation: Array.from({ length: 3 }, () => ({ min: null, max: null })),
+      rotation: Array.from({ length: 3 }, () => ({ min: null, max: null }))
+    };
     // Without file limits, a bone may move about as far as its offset from the parent.
     this.translationSpan ??= Math.max(1, Math.hypot(...translation));
-    sync(this.translation, translation, this.limits.translation, this.translationSpan);
-    drawRotationCube(this.rotation, this.bone.transform.getLocalRotationMatrix());
+    sync(this.translation, translation, limits.translation, this.translationSpan);
+    sync(this.rotationSliders, rotation, limits.rotation, 180);
+    drawRotationCube(this.rotation, displayed.getLocalRotationMatrix());
   }
   /** @param {{translation: ({min: number, max: number} | null)[], rotation: ({min: number, max: number} | null)[]} | null} ranges */
   setAnimationRanges(ranges) {
-    this.translation.forEach((slider, axis) => {
-      this.spans.get(slider).animation = ranges?.translation[axis] ?? null;
-    });
+    for (const [kind, sliders] of [["translation", this.translation], ["rotation", this.rotationSliders]]) {
+      sliders.forEach((slider, axis) => {
+        this.rangeStates.individual.get(slider).animation = ranges?.[kind][axis] ?? null;
+      });
+    }
     this.setSliders();
   }
   /** @returns {boolean} whether the bone was changed */
   updateBone(){
-    const transform = this.bone.transform;
+    const transform = this.getDisplayTransform();
     let edited = false;
     const apply = (sliders, values, set) => {
       let changed = false;
@@ -506,12 +607,39 @@ class BoneControll{
       edited ||= changed;
     };
     apply(this.translation, transform.translation, values => transform.setTranslation(values));
+    apply(this.rotationSliders, transform.rotation, values => transform.setRotation(values));
     if (this.pendingRotation) {
       transform.setRotation(this.pendingRotation);
       this.pendingRotation = null;
-      drawRotationCube(this.rotation, transform.getLocalRotationMatrix());
       edited = true;
     }
+    if (edited && this.displayMode === "hierarchal") {
+      const parent = this.bone.parent?.getWorldMatrix() ?? mat4();
+      const position = mult(inverse(parent), vec4(...transform.translation, 1));
+      const local = mult(transpose(this.getWorldRotationMatrix(this.bone.parent)), transform.getLocalRotationMatrix());
+      for (let i = 0; i < 3; i++) local[i][3] = position[i];
+      const properties = new FBX_properties();
+      for (const name of this.bone.properties.names) properties.set(name, this.bone.properties.get(name));
+      const converted = new FBX_transform(properties);
+      converted.setMatrix(local);
+      converted.setScale(this.bone.transform.scale);
+      converted.setRotation(this.nearestRotation(converted.rotation, this.bone.transform.rotation));
+      const current = converted.getMatrix();
+      converted.setTranslation(converted.translation.map((value, axis) => value + position[axis] - current[axis][3]));
+      for (const kind of ["translation", "rotation"]) {
+        const values = converted[kind];
+        const previous = this.bone.transform[kind];
+        const bounded = values.map((value, axis) => {
+          const { min, max } = this.limits[kind][axis];
+          return Math.max(Math.min(previous[axis], min ?? -Infinity),
+            Math.min(Math.max(previous[axis], max ?? Infinity), value));
+        });
+        if (kind === "translation") converted.setTranslation(bounded);
+        else converted.setRotation(bounded);
+      }
+      this.bone.transform.setTranslation(converted.translation).setRotation(converted.rotation);
+    }
+    if (edited) this.setSliders();
     return edited;
   }
 }
@@ -524,7 +652,7 @@ const UPLOAD_MODEL = "upload";
 async function main() {
   const { device, context, pipeline } = await setup();
   const camera = await setupCamera();
-  setupResolution(context.canvas);
+  setupResolution(context.canvas, device.limits.maxTextureDimension2D);
   const objects = [];
   let modelControls = null;
   StartRender(device, context, pipeline, objects, camera, timestamp => modelControls?.update(timestamp));
@@ -675,6 +803,8 @@ function createModelControls(fbx, deformers, bones, pauseButton = null) {
   const poseNames = poses.map(pose => pose.name);
   // The model starts in the transforms stored in the file, which can differ from every pose.
   savedPoses.set(fbx, { [ORIGINAL_POSE]: snapshotBones(fbx) });
+  const displayDrop = new DropDown(["individual", "hierarchal"], "individual", "bone display");
+  displayDrop.input.setAttribute("aria-label", "bone display");
   const poseDrop = new DropDown([ORIGINAL_POSE, ...poseNames, CUSTOM_POSE], ORIGINAL_POSE, "select pose");
   // Nothing has been customized yet; boneUpdate enables it after the first edit.
   poseDrop.input.querySelector(`option[value="${CUSTOM_POSE}"]`).disabled = true;
@@ -683,14 +813,39 @@ function createModelControls(fbx, deformers, bones, pauseButton = null) {
   clips.forEach((clip, index) => { animationDrop.input.options[index + 1].textContent = clip.name; });
   animationDrop.input.disabled = clips.length === 0;
   bones ??= getModelBoneLimits(fbx);
+  const boneGrid = document.createElement("div");
+  boneGrid.className = "bone-grid";
+  new DocItem(boneGrid);
   const controllers = bones.map(({ bone, limits }) => new BoneControll(bone, limits));
+  boneGrid.append(...controllers.map(controller => controller.element));
   const animation = createAnimationControls(clips, animationDrop, controllers, pauseButton);
+  displayDrop.input.addEventListener("change", () => {
+    try {
+      for (const controller of controllers) controller.setDisplayMode(displayDrop.Get());
+    } catch (error) {
+      console.error(error);
+      displayDrop.input.value = "individual";
+      for (const controller of controllers) controller.setDisplayMode("individual");
+      alert(`Could not display world-space bones: ${error.message}`);
+    }
+    displayDrop.updated = false;
+  });
   for (const controller of controllers) {
     const update = () => {
       animation.pauseIfPlaying();
-      boneUpdate([controller], poseDrop, fbx);
+      try {
+        boneUpdate([controller], poseDrop, fbx);
+      } catch (error) {
+        console.error(error);
+        controller.pendingRotation = null;
+        controller.setSliders();
+        alert(`Could not edit bone "${controller.bone.name}": ${error.message}`);
+      }
+      if (displayDrop.Get() === "hierarchal") {
+        for (const child of controllers) child.setSliders();
+      }
     };
-    for (const slider of controller.translation) {
+    for (const slider of [...controller.translation, ...controller.rotationSliders]) {
       slider.input.addEventListener("input", update);
     }
     controller.rotation.addEventListener("input", update);
@@ -716,9 +871,10 @@ function createAnimationControls(clips, animationDrop, controllers, pauseButton)
   const revisions = new Map();
   const syncSliders = () => {
     for (const controller of controllers) {
-      if (revisions.get(controller.bone) !== controller.bone.properties.revision) {
+      const revision = controller.getDisplayRevision();
+      if (revisions.get(controller.bone) !== revision) {
         controller.setSliders();
-        revisions.set(controller.bone, controller.bone.properties.revision);
+        revisions.set(controller.bone, revision);
       }
     }
   };

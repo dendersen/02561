@@ -1471,8 +1471,9 @@ class FBX_animation {
       ? null : FBX_timeToSeconds(this.stopTicks - this.startTicks);
   }
   /**
-   * Apply this clip at an absolute time in seconds. Override layers are evaluated
-   * in order; additive layers are rejected and non-model targets are skipped.
+   * Apply this clip at an absolute time in seconds, blending numeric components
+   * in layer order. Additive adds weighted values, Override replaces values, and
+   * Override-passthrough interpolates from lower layers. Non-model targets are skipped.
    * @param {number} time
    * @returns {this}
    */
@@ -1503,9 +1504,14 @@ class FBX_animation {
         throw new Error(`Invalid FBX animation layer ${layer.id} weight.`);
       }
       const blendMode = layer.properties.get("BlendMode", 0);
-      if (blendMode !== 0) {
+      if (blendMode !== 0 && blendMode !== 1 && blendMode !== 2) {
         throw new Error(`Unsupported FBX animation layer ${layer.id} blend mode ${blendMode}.`);
       }
+      const blend = (previous, value) => {
+        if (blendMode === 0) return previous + value * weight / 100;
+        if (blendMode === 1) return value;
+        return previous + (value - previous) * weight / 100;
+      };
       for (const channel of layer.channels) {
         const componentNames = new Set([...channel.properties.names, ...channel.curves.keys()]);
         for (const target of channel.targets) {
@@ -1530,10 +1536,10 @@ class FBX_animation {
               if (!Array.isArray(next)) next = defaults;
               next = next.slice();
               const previous = typeof next[axis] === "number" ? next[axis] : defaults[axis];
-              next[axis] = previous + (value - previous) * weight / 100;
+              next[axis] = blend(previous, value);
             } else {
               const previous = typeof next === "number" ? next : 0;
-              next = previous + (value - previous) * weight / 100;
+              next = blend(previous, value);
             }
             changed = true;
           }

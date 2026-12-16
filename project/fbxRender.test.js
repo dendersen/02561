@@ -277,22 +277,28 @@ function runFBXBoneSliderTests() {
   const last = settings?.lastChild;
   try {
     const controller = new BoneControll(bone);
+    if (controller.element.querySelector("h3").textContent !== bone.name ||
+        !equal(Array.from(controller.element.querySelectorAll(".bone-sliders label"), label => label.textContent),
+          ["T x", "T y", "T z", "R x", "R y", "R z"])) {
+      throw new Error("Each bone slot must have a name header and compact translation/rotation labels.");
+    }
     const drop = new DropDown(["bind", "custom"], "bind");
     const customOption = drop.input.options[1];
     customOption.disabled = true;
-    const sliders = controller.translation;
-    if (!equal(sliders.map(slider => slider.Get()), [-3.25, 4, 1])) {
-      throw new Error("Bone sliders must start at the actual local translation without clamping.");
+    const sliders = [...controller.translation, ...controller.rotationSliders];
+    if (!equal(sliders.map(slider => slider.Get()), [-3.25, 4, 1, 120, -30, 45])) {
+      throw new Error("Bone sliders must start at the actual local transform without clamping.");
     }
-    const values = [-3.5, 4.125, 0.75];
+    const cubeBefore = controller.rotation.toDataURL();
+    const values = [-3.5, 4.125, 0.75, 100, -20, 35];
     sliders.forEach((slider, axis) => {
       slider.input.value = values[axis];
       slider.input.dispatchEvent(new Event("input"));
     });
     boneUpdate([controller], drop, fbx);
     const { translation, rotation } = fbx.getBoneTransforms()[0];
-    if (!equal(translation, values) || !equal(rotation, [120, -30, 45])) {
-      throw new Error("Translation sliders must edit the live FBX bone without changing rotation.");
+    if (!equal([...translation, ...rotation], values) || controller.rotation.toDataURL() === cubeBefore) {
+      throw new Error("Bone sliders must edit the live transform and redraw the trackball.");
     }
     const revision = bone.properties.revision;
     boneUpdate([controller], drop, fbx);
@@ -315,7 +321,7 @@ function runFBXBoneSliderTests() {
     }
     choose("custom");
     const restored = fbx.getBoneTransforms()[0];
-    if (!equal(restored.translation, values) || !equal(restored.rotation, [120, -30, 45]) ||
+    if (!equal([...restored.translation, ...restored.rotation], values) ||
         !equal(sliders.map(slider => slider.Get()), values)) {
       throw new Error("Selecting custom must restore the last slider-edited pose.");
     }
@@ -361,6 +367,9 @@ function runFBXBoneTrackballTests() {
     pointer("pointermove", 95, 64);
     pointer("pointerup", 95, 64);
     const edited = bone.transform.rotation.slice();
+    if (controller.rotationSliders.some((slider, axis) => Math.abs(slider.Get() - edited[axis]) > 1e-8)) {
+      throw new Error("Trackball edits must immediately update rotation sliders.");
+    }
     if (Math.abs(edited[1]) < 1 || drop.input.value !== "custom" || drop.input.options[1].disabled) {
       throw new Error("Dragging the cube must rotate the bone and save a custom pose.");
     }
@@ -441,7 +450,8 @@ function runFBXBoneLimitTests() {
     const controller = new BoneControll(limited, getBoneLimits(limited, defaults));
     const range = slider => [Number(slider.input.min), Number(slider.input.max), slider.Get()];
     if (!equal(range(controller.translation[1]), [-3, 7, 0]) ||
-        !equal(range(controller.translation[2]), [0, 14, 7])) {
+        !equal(range(controller.translation[2]), [0, 14, 7]) ||
+        !equal(range(controller.rotationSliders[0]), [-30, 90, 90])) {
       throw new Error("Slider limits must use active FBX bounds, defaults, and preserve out-of-range poses.");
     }
     limited.transform.setTranslation(0, -10, 7);
@@ -457,16 +467,15 @@ function runFBXBoneLimitTests() {
     };
     const start = document.getElementById("settings").lastChild;
     createModelControls(fbx, { restPoses: [], bindPoses: [] });
-    const labels = [];
+    const headers = [];
     for (let item = start.nextSibling; item; item = item.nextSibling) {
-      if (item.tagName === "LABEL") labels.push(item.textContent);
+      headers.push(...Array.from(item.querySelectorAll(".bone-controls h3"), header => header.textContent));
     }
     if (!document.getElementById("settings").querySelector("select:last-of-type").disabled) {
       throw new Error("The animation selector must be disabled when the model has no clips.");
     }
-    if (labels.indexOf("unlimited X") < 0 ||
-        labels.indexOf("unlimited X") > labels.indexOf("limited X")) {
-      throw new Error("Bones at the same depth must retain their original order regardless of limits.");
+    if (!equal(headers, ["unlimited", "limited"])) {
+      throw new Error("Bones with equal descendant counts must retain their original order regardless of limits.");
     }
     const unbounded = new BoneControll(unlimited, getBoneLimits(unlimited, defaults));
     if (!equal(range(unbounded.translation[0]), [-1, 1, 0])) {
@@ -505,14 +514,13 @@ function runFBXBoneHierarchyTests() {
   const last = settings?.lastChild;
   try {
     createModelControls(fbx, { restPoses: [], bindPoses: [] });
-    const labels = [];
+    const headers = [];
     for (let item = last ? last.nextSibling : document.getElementById("settings").firstChild;
       item; item = item.nextSibling) {
-      if (item.tagName === "LABEL" && item.textContent.endsWith(" X") &&
-          !item.textContent.endsWith(" Rot X")) labels.push(item.textContent);
+      headers.push(...Array.from(item.querySelectorAll(".bone-controls h3"), header => header.textContent));
     }
-    if (!equal(labels, ["other root X", "root X", "other child X", "child X", "grandchild X"])) {
-      throw new Error("Bone controls must follow hierarchy depth, including non-bone ancestors, with stable ties.");
+    if (!equal(headers, ["root", "other root", "child", "grandchild", "other child"])) {
+      throw new Error("Bone controls must sort by all descendant bones, traversing non-bone nodes, with stable ties.");
     }
   } finally {
     if (settings) {
@@ -588,6 +596,117 @@ function runFBXBoneSpanTests() {
     } else {
       document.getElementById("settings")?.remove();
     }
+  }
+  return { passed: true };
+}
+
+function runFBXBoneDisplayModeTests() {
+  const root = new FBX_model(100n, "root", "Null");
+  const parent = new FBX_model(101n, "parent", "LimbNode").setParent(root);
+  const child = new FBX_model(102n, "child", "LimbNode").setParent(parent);
+  root.transform.setTranslation(10, 0, 0).setRotation(0, 0, 90);
+  parent.transform.setTranslation(1, 0, 0);
+  child.transform.setTranslation(2, 0, 0);
+  const clip = {
+    name: "parent motion", layers: [], startTime: 0, duration: 2,
+    apply(time) { root.transform.setRotation(0, 0, 60 + time * 30); }
+  };
+  const fbx = { nodes: {}, getModels: () => [root, parent, child], getAnimations: () => [clip] };
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  let controls;
+  try {
+    controls = createModelControls(fbx, { restPoses: [], bindPoses: [] });
+    const panel = document.getElementById("settings");
+    const mode = panel.querySelector('select[aria-label="bone display"]');
+    const slider = name => panel.querySelector(`input[aria-label="${name}"]`);
+    const value = name => Number(slider(name).value);
+    const near = (a, b) => Math.abs(a - b) < 1e-6;
+    const choose = next => { mode.value = next; mode.dispatchEvent(new Event("change")); };
+    const edit = (name, next) => {
+      slider(name).value = String(next);
+      slider(name).dispatchEvent(new Event("input"));
+    };
+    if (mode.value !== "individual" || value("child X") !== 2 || value("child Rot Z") !== 0) {
+      throw new Error("Individual display must show local bone transforms.");
+    }
+    const cube = panel.querySelector('.bone-controls[aria-label="child"] canvas');
+    const localImage = cube.toDataURL();
+    const revision = child.properties.revision;
+    choose("hierarchal");
+    if (!near(value("child X"), 10) || !near(value("child Y"), 3) ||
+        !near(value("child Rot Z"), 90) || child.properties.revision !== revision ||
+        cube.toDataURL() === localImage) {
+      throw new Error("Hierarchal display must include bone and non-bone ancestors without changing the model.");
+    }
+    edit("parent Rot Z", 135);
+    if (!near(parent.transform.rotation[2], 45) || !near(value("child Rot Z"), 135) ||
+        !near(value("child X"), 10 - Math.sqrt(2))) {
+      throw new Error("Editing a world-space parent must convert to local and immediately refresh child cards.");
+    }
+    const desiredX = value("child X") + 0.5;
+    edit("child X", desiredX);
+    if (!near(child.getWorldMatrix()[0][3], desiredX) || !near(parent.transform.rotation[2], 45)) {
+      throw new Error("World-space translation edits must change only the selected bone's local transform.");
+    }
+    edit("child Rot Z", 150);
+    if (!near(child.transform.rotation[2], 15) || !near(child.getWorldMatrix()[0][3], desiredX)) {
+      throw new Error("World-space rotation sliders must preserve the world-space position.");
+    }
+    root.transform.setRotation(0, 0, 60);
+    controls.update(0);
+    if (!near(value("child Rot Z"), 120)) {
+      throw new Error("External ancestor edits must refresh hierarchical displays even when the child revision is unchanged.");
+    }
+    const animation = Array.from(panel.querySelectorAll("select")).at(-1);
+    animation.value = "0";
+    animation.dispatchEvent(new Event("change"));
+    controls.update(1000);
+    controls.update(1500);
+    if (!near(value("child Rot Z"), 135)) {
+      throw new Error("Animation of an ancestor must update the child's world-space sliders.");
+    }
+    const beforeDrag = child.transform.rotation.slice();
+    cube.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
+    controls.update(2500);
+    if (equal(child.transform.rotation, beforeDrag) || !near(root.transform.rotation[2], 75)) {
+      throw new Error("World-space trackball edits must change the local bone and pause ancestor animation.");
+    }
+    choose("individual");
+    if (!near(value("child X"), child.transform.translation[0]) ||
+        !near(value("child Rot Z"), child.transform.rotation[2])) {
+      throw new Error("Switching back must restore local displays without changing the edited pose.");
+    }
+    root.transform.setRotation(0, 0, 30).setScale(2, 3, 4);
+    parent.properties.set("InheritType", 1);
+    child.properties.set("InheritType", 1);
+    parent.transform.setRotation(0, 0, 40);
+    child.transform.setRotation(0, 0, 50).setScale(-1, 2, 3);
+    choose("hierarchal");
+    const position = child.getWorldMatrix().map(row => row[3]);
+    if (!near(value("child Rot Z"), 120) || !near(value("child X"), position[0])) {
+      throw new Error("Hierarchical orientation must compose parent rotations even with inherited non-uniform scale.");
+    }
+    edit("child Rot Z", 130);
+    if (!near(child.transform.rotation[2], 60) || !equal(child.transform.scale, [-1, 2, 3]) ||
+        !near(child.getWorldMatrix()[0][3], position[0])) {
+      throw new Error("World-space edits must preserve signed scale and position under non-uniformly scaled ancestors.");
+    }
+    child.properties.set("PreRotation", [10, 20, 30]).set("PostRotation", [-5, 15, 0])
+      .set("RotationPivot", [1, 2, 3]).set("RotationOrder", 3);
+    controls.update(3000);
+    const before = child.getWorldMatrix();
+    edit("child X", before[0][3] + 0.25);
+    const after = child.getWorldMatrix();
+    if (!near(after[0][3], before[0][3] + 0.25) ||
+        before.slice(0, 3).some((row, i) => row.slice(0, 3).some((value, j) => !near(value, after[i][j])))) {
+      throw new Error("World translation edits must preserve pivoted rotations, pre/post rotations and rotation order.");
+    }
+  } finally {
+    controls?.dispose();
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else document.getElementById("settings")?.remove();
   }
   return { passed: true };
 }
@@ -671,6 +790,14 @@ function runFBXAnimationControlTests() {
         equal(bone.transform.rotation, rotation)) {
       throw new Error("Keyboard rotation during playback must pause and save the custom pose.");
     }
+    button.click();
+    const rotationSlider = document.querySelector('input[aria-label="bone Rot X"]');
+    rotationSlider.value = "15";
+    rotationSlider.dispatchEvent(new Event("input"));
+    controls.update(11000);
+    if (button.textContent !== "Resume" || pose.value !== "custom" || bone.transform.rotation[0] !== 15) {
+      throw new Error("Rotation slider edits during playback must pause and save the custom pose.");
+    }
     controls.dispose();
     if (!button.hidden || animation.value !== "None") {
       throw new Error("Disposing model controls must stop playback and hide the pause button.");
@@ -727,6 +854,9 @@ function runFBXResolutionTests() {
   const last = settings?.lastChild;
   const originalWidth = canvas.width;
   const originalHeight = canvas.height;
+  const originalStyle = canvas.getAttribute("style");
+  const workspace = canvas.closest("#workspace");
+  const originalWorkspaceStyle = workspace?.getAttribute("style");
   const previousRender = __RENDER__;
   const previousDepth = __depthTexture__;
   const textures = [];
@@ -746,7 +876,7 @@ function runFBXResolutionTests() {
   try {
     canvas.width = canvas.height = 512;
     const display = canvas.getBoundingClientRect();
-    const slider = setupResolution(canvas);
+    const slider = setupResolution(canvas, 2048);
     if (slider.Get() !== 100 || slider.input.nextElementSibling.textContent !== "100%") {
       throw new Error("Resolution must start at 100% and display its scale.");
     }
@@ -772,9 +902,46 @@ function runFBXResolutionTests() {
     }
     render();
     if (textures.length !== 5) throw new Error("Unchanged resolutions must reuse the depth texture.");
+    const size = document.querySelector('input[aria-label="canvas size (px)"]');
+    slider.input.value = "150";
+    slider.input.dispatchEvent(new Event("input"));
+    size.value = "800";
+    size.dispatchEvent(new Event("change"));
+    if (canvas.width !== 1200 || canvas.height !== 1200 ||
+        canvas.getBoundingClientRect().width !== 800 || canvas.getBoundingClientRect().height !== 800 ||
+        slider.Get() !== 150) {
+      throw new Error("Canvas pixel size must set display dimensions while preserving the resolution multiplier.");
+    }
+    render();
+    if (textures.at(-1).width !== 1200 || !textures.at(-2).destroyed) {
+      throw new Error("Changing canvas size must resize the depth texture.");
+    }
+    slider.input.value = "25";
+    slider.input.dispatchEvent(new Event("input"));
+    if (canvas.width !== 200 || canvas.getBoundingClientRect().width !== 800) {
+      throw new Error("Resolution scale must multiply the newly selected canvas size.");
+    }
+    for (const value of ["", "0", "-1", "1.5", "10000"]) {
+      size.value = value;
+      size.dispatchEvent(new Event("change"));
+      if (size.validationMessage === "" || canvas.width !== 200 || canvas.getBoundingClientRect().width !== 800) {
+        throw new Error("Invalid canvas sizes must be reported without changing display or buffer dimensions.");
+      }
+    }
+    size.value = "640";
+    size.dispatchEvent(new Event("change"));
+    if (size.validationMessage !== "" || canvas.width !== 160 || canvas.getBoundingClientRect().width !== 640) {
+      throw new Error("A valid canvas size must recover from validation errors and retain the current scale.");
+    }
   } finally {
     canvas.width = originalWidth;
     canvas.height = originalHeight;
+    if (originalStyle === null) canvas.removeAttribute("style");
+    else canvas.setAttribute("style", originalStyle);
+    if (workspace) {
+      if (originalWorkspaceStyle === null) workspace.removeAttribute("style");
+      else workspace.setAttribute("style", originalWorkspaceStyle);
+    }
     __RENDER__ = previousRender;
     __depthTexture__ = previousDepth;
     if (settings) {
