@@ -1472,7 +1472,8 @@ class FBX_animation {
   }
   /**
    * Apply this clip at an absolute time in seconds, blending numeric components
-   * in layer order. Additive adds weighted values, Override replaces values, and
+   * in layer order. The base layer supplies absolute values, ignoring its weight.
+   * Above it, Additive adds weighted values, Override replaces values, and
    * Override-passthrough interpolates from lower layers. Non-model targets are skipped.
    * @param {number} time
    * @returns {this}
@@ -1493,7 +1494,7 @@ class FBX_animation {
       }
       return modelValues.get(property);
     };
-    for (const layer of this.layers) {
+    for (const [layerIndex, layer] of this.layers.entries()) {
       const muted = layer.properties.get("Mute", false);
       if (muted === true || muted === 1) continue;
       if (muted !== false && muted !== 0) {
@@ -1508,6 +1509,7 @@ class FBX_animation {
         throw new Error(`Unsupported FBX animation layer ${layer.id} blend mode ${blendMode}.`);
       }
       const blend = (previous, value) => {
+        if (layerIndex === 0) return value;
         if (blendMode === 0) return previous + value * weight / 100;
         if (blendMode === 1) return value;
         return previous + (value - previous) * weight / 100;

@@ -492,22 +492,52 @@ function runFBXAnimationTests() {
   weightedClip.layers = [weightedClip.layers[0]]
   weightedClip.layers[0].properties.set("Weight", 50)
   weightedClip.apply(0).apply(0)
-  if (weightedBone.transform.translation.join(",") !== "1,3.5,0") {
-    throw new Error("Animation layer weights must blend sampled values against the initial model properties")
+  if (weightedBone.transform.translation.join(",") !== "2,7,0") {
+    throw new Error("The base animation layer must supply absolute values regardless of its weight")
   }
   weightedClip.layers[0].properties.set("Mute", true)
   weightedClip.apply(0)
-  if (weightedBone.transform.translation.join(",") !== "1,3.5,0") {
+  if (weightedBone.transform.translation.join(",") !== "2,7,0") {
     throw new Error("Muted animation layers must not change model properties")
+  }
+  return { passed: true }
+}
+
+function runFBXAnimationBaseLayerTests() {
+  const fbx = createFBXAnimationFixture()
+  const clip = fbx.getAnimations()[0]
+  const bone = fbx.getModels().find(model => model.id === 3n)
+  bone.transform.setTranslation(10, 20, 30).setRotation(30, -40, 50).setScale(2, 3, 4)
+  const base = clip.layers[0]
+  clip.layers = [base]
+  for (const [id, property, values] of [
+    [98n, "Lcl Rotation", [5, 10, 15]], [99n, "Lcl Scaling", [1, 1, 1]]
+  ]) {
+    const channel = new FBX_animationChannel({
+      properties: [new FBX_propertyPrimitive("test", id), new FBX_propertyPrimitive("test", property)],
+      nodes: {}
+    })
+    channel.targets = [{ id: bone.id, model: bone, property, type: "Model" }]
+    values.forEach((value, axis) => channel.properties.set(`d|${"XYZ"[axis]}`, value))
+    base.channels.push(channel)
+  }
+  for (const weight of [0, 25, 100]) {
+    base.properties.set("Weight", weight)
+    clip.apply(0).apply(-1).apply(0)
+    if (bone.transform.translation.join(",") !== "2,7,0" ||
+        bone.transform.rotation.join(",") !== "5,10,15" ||
+        bone.transform.scale.join(",") !== "1,1,1") {
+      throw new Error("Base-layer keys must replace authored translation, rotation and scale without accumulating")
+    }
   }
   return { passed: true }
 }
 
 function runFBXAnimationBlendModeTests() {
   const cases = [
-    [0, [[0, 14, 0.2], [25, 15.5, 0.4], [100, 20, 1]]],
+    [0, [[0, 8, 0.2], [25, 9.5, 0.4], [100, 14, 1]]],
     [1, [[0, 6, 0.8], [25, 6, 0.8], [100, 6, 0.8]]],
-    [2, [[0, 14, 0.2], [25, 12, 0.35], [100, 6, 0.8]]]
+    [2, [[0, 8, 0.2], [25, 7.5, 0.35], [100, 6, 0.8]]]
   ]
   for (const [mode, samples] of cases) {
     for (const [weight, x, visibility] of samples) {
@@ -533,13 +563,13 @@ function runFBXAnimationBlendModeTests() {
       overlay.channels[0].properties.set("d|Visibility", 0.8)
       overlay.properties.set("BlendMode", mode).set("Weight", weight)
       clip.apply(0).apply(0)
-      if (bone.transform.translation.some((value, axis) => Math.abs(value - [x, 22, 31][axis]) > 1e-8) ||
+      if (bone.transform.translation.some((value, axis) => Math.abs(value - [x, 4, 2][axis]) > 1e-8) ||
           Math.abs(mesh.properties.get("Visibility") - visibility) > 1e-8) {
         throw new Error(`Blend mode ${mode} at weight ${weight} must blend vectors and scalars without accumulating samples`)
       }
       overlay.properties.set("Mute", true)
       clip.apply(0)
-      if (bone.transform.translation.join(",") !== "14,22,31") {
+      if (bone.transform.translation.join(",") !== "8,4,2") {
         throw new Error("Muting an overlay must leave the evaluated lower layer unchanged")
       }
       overlay.properties.set("Mute", false).set("BlendMode", 3)
