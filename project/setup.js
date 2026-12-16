@@ -184,6 +184,7 @@ async function setupCamera() {
     "swap control scheme: ",undefined,
   );
   const canvas = document.getElementById("canvas");
+  canvas.addEventListener("wheel", event => event.preventDefault(), { passive: false });
   const orientation = new Quaternion().make_rot_angle_axis(Math.PI, vec3(0, 1, 0));
   const speed = new Slider(0, 100, 50, 0.01, true, "move sensitivity");
   const dolly = new MouseEvent(canvas.id,
@@ -301,15 +302,51 @@ function getModelBoneLimits(fbx) {
   }).sort((a, b) => modelDepth(a.bone) - modelDepth(b.bone));
 }
 
-/** Edit a bone's absolute local translation (FBX units) and Euler rotation (degrees). */
+/** Draw the local rotation as an orthographic cube, with the positive Z face in front. */
+function drawRotationCube(canvas, matrix) {
+  const context = canvas.getContext("2d");
+  const faces = [
+    ["Front", [0, 0, 1], [1, 0, 0], [0, 1, 0]],
+    ["Back", [0, 0, -1], [-1, 0, 0], [0, 1, 0]],
+    ["Left", [-1, 0, 0], [0, 0, 1], [0, 1, 0]],
+    ["Right", [1, 0, 0], [0, 0, -1], [0, 1, 0]],
+    ["Top", [0, 1, 0], [1, 0, 0], [0, 0, -1]],
+    ["Bottom", [0, -1, 0], [1, 0, 0], [0, 0, 1]]
+  ];
+  const transform = v => [0, 1, 2].map(i => matrix[i][0] * v[0] + matrix[i][1] * v[1] + matrix[i][2] * v[2]);
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.save();
+  context.translate(canvas.width / 2, canvas.height / 2);
+  for (const [label, normal, right, up] of faces) {
+    const n = transform(normal), r = transform(right), u = transform(up);
+    if (n[2] <= 1e-6) continue;
+    const size = canvas.width * 0.28;
+    context.save();
+    context.transform(size * r[0], -size * r[1], -size * u[0], size * u[1], size * n[0], -size * n[1]);
+    context.fillStyle = "#e7edf5";
+    context.strokeStyle = "#34495e";
+    context.lineWidth = 0.04;
+    context.fillRect(-1, -1, 2, 2);
+    context.strokeRect(-1, -1, 2, 2);
+    context.fillStyle = "#172b40";
+    context.font = "bold 0.4px sans-serif";
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.fillText(label, 0, 0, 1.8);
+    context.restore();
+  }
+  context.restore();
+}
+
+/** Edit a bone's absolute local translation (FBX units) and rotation. */
 class BoneControll{
   /** @param {FBX_model} bone @param {ReturnType<typeof getBoneLimits>} [limits] */
   constructor(bone, limits = getBoneLimits(bone, new FBX_properties())){
     this.bone = bone;
     this.limits = limits;
     this.spans = new Map();
-    const sliders = label => Array.from("XYZ", axis => {
-      const name = `${bone.name} ${label}${axis}`;
+    this.translation = Array.from("XYZ", axis => {
+      const name = `${bone.name} ${axis}`;
       const slider = new Slider(-1, 1, 0, "any", true, name);
       const span = document.createElement("input");
       span.type = "number";
@@ -346,8 +383,74 @@ class BoneControll{
       });
       return slider;
     });
-    this.translation = sliders("");
-    this.rotation = sliders("Rot ");
+    this.rotation = document.createElement("canvas");
+    this.rotation.width = this.rotation.height = 128;
+    this.rotation.className = "bone-rotation";
+    this.rotation.tabIndex = 0;
+    this.rotation.setAttribute("role", "group");
+    this.rotation.setAttribute("aria-label", `${bone.name} rotation; drag or use arrow keys to rotate`);
+    new DocItem(this.rotation, `${bone.name} rotation`);
+    const state = { orientation: new Quaternion(), incremental: new Quaternion(), previous: null };
+    const speed = { Get: () => 50 };
+    let pointer = null;
+    const move = event => {
+      quarternionFunc({
+        memory: state, position: [event.clientX, event.clientY],
+        clicked: event.type === "pointerdown", held: event.type !== "pointerup", released: event.type === "pointerup"
+      }, this.rotation, speed);
+      if (event.type === "pointerdown") return;
+      const delta = new Quaternion(state.incremental).invert().get_mat4();
+      const previous = this.bone.transform.rotation;
+      const scratch = new FBX_transform(new FBX_properties([
+        ["RotationOrder", "", "", "", this.bone.properties.get("RotationOrder", 0)]
+      ]));
+      scratch.setLocalRotationMatrix(mult(delta, this.bone.transform.getLocalRotationMatrix()));
+      const order = ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX"][this.bone.properties.get("RotationOrder", 0)];
+      const middle = "XYZ".indexOf(order[1]);
+      const alternate = scratch.rotation.map((angle, axis) => axis === middle ? 180 - angle : angle + 180);
+      const closest = angles => angles.map((angle, axis) =>
+        angle + 360 * Math.round((previous[axis] - angle) / 360));
+      const candidates = [closest(scratch.rotation), closest(alternate)];
+      candidates.sort((a, b) => a.reduce((sum, value, axis) => sum + (value - previous[axis]) ** 2, 0) -
+        b.reduce((sum, value, axis) => sum + (value - previous[axis]) ** 2, 0));
+      this.pendingRotation = candidates[0].map((value, axis) => {
+        const { min, max } = this.limits.rotation[axis];
+        return Math.max(Math.min(previous[axis], min ?? -Infinity),
+          Math.min(Math.max(previous[axis], max ?? Infinity), value));
+      });
+      if (this.pendingRotation.some((value, axis) => Math.abs(value - previous[axis]) > 1e-5)) {
+        this.rotation.dispatchEvent(new Event("input", { bubbles: true }));
+      } else this.pendingRotation = null;
+    };
+    this.rotation.addEventListener("pointerdown", event => {
+      if (pointer !== null || event.button !== 0) return;
+      pointer = event.pointerId;
+      this.rotation.setPointerCapture(pointer);
+      move(event);
+    });
+    this.rotation.addEventListener("pointermove", event => { if (event.pointerId === pointer) move(event); });
+    this.rotation.addEventListener("pointerup", event => {
+      if (event.pointerId !== pointer) return;
+      move(event);
+      pointer = null;
+    });
+    this.rotation.addEventListener("pointercancel", event => {
+      if (event.pointerId !== pointer) return;
+      pointer = null;
+      state.previous = null;
+    });
+    this.rotation.addEventListener("keydown", event => {
+      const direction = {
+        ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]
+      }[event.key];
+      if (!direction || pointer !== null) return;
+      event.preventDefault();
+      const bounds = this.rotation.getBoundingClientRect();
+      const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
+      move({ type: "pointerdown", clientX: x, clientY: y });
+      move({ type: "pointerup", clientX: x + direction[0] * bounds.width / 20,
+        clientY: y + direction[1] * bounds.height / 20 });
+    });
     this.setSliders();
   }
   setSliders(){
@@ -371,20 +474,17 @@ class BoneControll{
       state.input.value = Number(slider.input.max) / 2 - Number(slider.input.min) / 2;
       state.input.setCustomValidity("");
     });
-    const { translation, rotation } = this.bone.transform;
-    // Without file limits: a bone may move about as far as its offset from the parent
-    // (at least 1 unit), and turn a full revolution around its starting angle.
+    const { translation } = this.bone.transform;
+    // Without file limits, a bone may move about as far as its offset from the parent.
     this.translationSpan ??= Math.max(1, Math.hypot(...translation));
     sync(this.translation, translation, this.limits.translation, this.translationSpan);
-    sync(this.rotation, rotation, this.limits.rotation, 180);
+    drawRotationCube(this.rotation, this.bone.transform.getLocalRotationMatrix());
   }
   /** @param {{translation: ({min: number, max: number} | null)[], rotation: ({min: number, max: number} | null)[]} | null} ranges */
   setAnimationRanges(ranges) {
-    for (const kind of ["translation", "rotation"]) {
-      this[kind].forEach((slider, axis) => {
-        this.spans.get(slider).animation = ranges?.[kind][axis] ?? null;
-      });
-    }
+    this.translation.forEach((slider, axis) => {
+      this.spans.get(slider).animation = ranges?.translation[axis] ?? null;
+    });
     this.setSliders();
   }
   /** @returns {boolean} whether the bone was changed */
@@ -406,7 +506,12 @@ class BoneControll{
       edited ||= changed;
     };
     apply(this.translation, transform.translation, values => transform.setTranslation(values));
-    apply(this.rotation, transform.rotation, values => transform.setRotation(values));
+    if (this.pendingRotation) {
+      transform.setRotation(this.pendingRotation);
+      this.pendingRotation = null;
+      drawRotationCube(this.rotation, transform.getLocalRotationMatrix());
+      edited = true;
+    }
     return edited;
   }
 }
@@ -558,7 +663,7 @@ function modelPoses(deformers) {
 }
 
 /**
- * Add pose and animation dropdowns and bone sliders for one model to #settings.
+ * Add pose, animation, and bone controls for one model to #settings.
  * @param {FBX} fbx
  * @param {FBXDeformations} deformers
  * @param {ReturnType<typeof getModelBoneLimits>} [bones]
@@ -571,7 +676,7 @@ function createModelControls(fbx, deformers, bones, pauseButton = null) {
   // The model starts in the transforms stored in the file, which can differ from every pose.
   savedPoses.set(fbx, { [ORIGINAL_POSE]: snapshotBones(fbx) });
   const poseDrop = new DropDown([ORIGINAL_POSE, ...poseNames, CUSTOM_POSE], ORIGINAL_POSE, "select pose");
-  // Nothing has been customized yet; boneUpdate enables it after the first slider edit.
+  // Nothing has been customized yet; boneUpdate enables it after the first edit.
   poseDrop.input.querySelector(`option[value="${CUSTOM_POSE}"]`).disabled = true;
   const clips = fbx.getAnimations();
   const animationDrop = new DropDown(["None", ...clips.map((_, index) => String(index))], "None", "select animation");
@@ -585,9 +690,10 @@ function createModelControls(fbx, deformers, bones, pauseButton = null) {
       animation.pauseIfPlaying();
       boneUpdate([controller], poseDrop, fbx);
     };
-    for (const slider of [...controller.translation, ...controller.rotation]) {
+    for (const slider of controller.translation) {
       slider.input.addEventListener("input", update);
     }
+    controller.rotation.addEventListener("input", update);
   }
   poseDrop.input.addEventListener("change", () => {
     animation.clear();
@@ -719,7 +825,7 @@ function boneUpdate(controllers, dropDown, fbx) {
 
 /** Dropdown value for the file's loaded transforms; real pose values always carry FBX's "\0\x01Pose" suffix. */
 const ORIGINAL_POSE = "Original";
-/** Dropdown value for slider-edited bones. */
+/** Dropdown value for manually edited bones. */
 const CUSTOM_POSE = "custom";
 /** @typedef {Map<FBX_model, {translation: number[], rotation: number[], scale: number[]}>} BoneSnapshot */
 /** @type {WeakMap<FBX, Record<string, BoneSnapshot>>} */

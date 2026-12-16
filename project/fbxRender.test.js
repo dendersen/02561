@@ -280,19 +280,19 @@ function runFBXBoneSliderTests() {
     const drop = new DropDown(["bind", "custom"], "bind");
     const customOption = drop.input.options[1];
     customOption.disabled = true;
-    const sliders = [...controller.translation, ...controller.rotation];
-    if (!equal(sliders.map(slider => slider.Get()), [-3.25, 4, 1, 120, -30, 45])) {
-      throw new Error("Bone sliders must start at the actual local transform without clamping.");
+    const sliders = controller.translation;
+    if (!equal(sliders.map(slider => slider.Get()), [-3.25, 4, 1])) {
+      throw new Error("Bone sliders must start at the actual local translation without clamping.");
     }
-    const values = [-3.5, 4.125, 0.75, 119.5, -29.5, 45.25];
+    const values = [-3.5, 4.125, 0.75];
     sliders.forEach((slider, axis) => {
       slider.input.value = values[axis];
       slider.input.dispatchEvent(new Event("input"));
     });
     boneUpdate([controller], drop, fbx);
     const { translation, rotation } = fbx.getBoneTransforms()[0];
-    if (!equal([...translation, ...rotation], values)) {
-      throw new Error("Translation and rotation sliders must edit the live FBX bone.");
+    if (!equal(translation, values) || !equal(rotation, [120, -30, 45])) {
+      throw new Error("Translation sliders must edit the live FBX bone without changing rotation.");
     }
     const revision = bone.properties.revision;
     boneUpdate([controller], drop, fbx);
@@ -315,9 +315,95 @@ function runFBXBoneSliderTests() {
     }
     choose("custom");
     const restored = fbx.getBoneTransforms()[0];
-    if (!equal([...restored.translation, ...restored.rotation], values) ||
+    if (!equal(restored.translation, values) || !equal(restored.rotation, [120, -30, 45]) ||
         !equal(sliders.map(slider => slider.Get()), values)) {
       throw new Error("Selecting custom must restore the last slider-edited pose.");
+    }
+  } finally {
+    if (settings) {
+      while (settings.lastChild !== last) settings.lastChild.remove();
+    } else {
+      document.getElementById("settings")?.remove();
+    }
+  }
+  return { passed: true };
+}
+
+function runFBXBoneTrackballTests() {
+  const fbx = createFBXModelFixture();
+  const bone = fbx.getModels().find(model => model.isBone);
+  const settings = document.getElementById("settings");
+  const last = settings?.lastChild;
+  try {
+    for (let order = 0; order < 6; order++) {
+      bone.properties.set("RotationOrder", order);
+      bone.transform.setRotation(30, -40, 50);
+      const matrix = bone.transform.getLocalRotationMatrix();
+      bone.transform.setLocalRotationMatrix(matrix);
+      const result = bone.transform.getLocalRotationMatrix();
+      if (matrix.some((row, i) => row.some((value, j) => Math.abs(value - result[i][j]) > 1e-6))) {
+        throw new Error(`Local rotation matrix must round-trip in rotation order ${order}.`);
+      }
+    }
+    bone.properties.set("RotationOrder", 0);
+    bone.transform.setRotation(0, 0, 0);
+    const controller = new BoneControll(bone);
+    const drop = new DropDown(["Original", "custom"], "Original");
+    drop.input.options[1].disabled = true;
+    savedPoses.set(fbx, { Original: snapshotBones(fbx) });
+    controller.rotation.addEventListener("input", () => boneUpdate([controller], drop, fbx));
+    controller.rotation.setPointerCapture = () => {};
+    const rect = controller.rotation.getBoundingClientRect();
+    const pointer = (type, x, y) => controller.rotation.dispatchEvent(new PointerEvent(type, {
+      pointerId: 1, button: 0, clientX: rect.left + x, clientY: rect.top + y
+    }));
+    pointer("pointerdown", 64, 64);
+    pointer("pointermove", 95, 64);
+    pointer("pointerup", 95, 64);
+    const edited = bone.transform.rotation.slice();
+    if (Math.abs(edited[1]) < 1 || drop.input.value !== "custom" || drop.input.options[1].disabled) {
+      throw new Error("Dragging the cube must rotate the bone and save a custom pose.");
+    }
+    drop.input.value = "Original";
+    drop.input.dispatchEvent(new Event("change"));
+    boneUpdate([controller], drop, fbx);
+    if (!equal(bone.transform.rotation, [0, 0, 0])) throw new Error("Original pose must restore rotation.");
+    drop.input.value = "custom";
+    drop.input.dispatchEvent(new Event("change"));
+    boneUpdate([controller], drop, fbx);
+    if (!equal(bone.transform.rotation, edited)) throw new Error("Custom pose must restore trackball rotation.");
+    const revision = bone.properties.revision;
+    pointer("pointerdown", 64, 64);
+    pointer("pointerup", 64, 64);
+    if (bone.properties.revision !== revision) throw new Error("A click without movement must not edit the bone.");
+    bone.transform.setRotation(120, 110, 30);
+    controller.setSliders();
+    const before = bone.transform.rotation.slice();
+    pointer("pointerdown", 64, 64);
+    pointer("pointermove", 65, 64);
+    pointer("pointerup", 65, 64);
+    if (bone.transform.rotation.some((value, axis) => Math.abs(value - before[axis]) > 15)) {
+      throw new Error("A small drag must not jump to a distant equivalent Euler representation.");
+    }
+    bone.transform.setRotation(0, 0, 0);
+    controller.limits.rotation[1] = { min: -5, max: 5 };
+    pointer("pointerdown", 64, 64);
+    pointer("pointermove", 120, 64);
+    pointer("pointerup", 120, 64);
+    if (Math.abs(bone.transform.rotation[1]) > 5.00001 || Math.abs(bone.transform.rotation[1]) < 4.9) {
+      throw new Error("Trackball rotation must respect enabled FBX rotation limits.");
+    }
+    const context = controller.rotation.getContext("2d");
+    const fillText = context.fillText;
+    const labels = new Set();
+    context.fillText = text => labels.add(text);
+    for (const [angle, axis] of [[0, [0, 1, 0]], [180, [0, 1, 0]], [90, [0, 1, 0]],
+      [-90, [0, 1, 0]], [90, [1, 0, 0]], [-90, [1, 0, 0]]]) {
+      drawRotationCube(controller.rotation, rotate(angle, axis));
+    }
+    context.fillText = fillText;
+    if (!["Front", "Back", "Left", "Right", "Top", "Bottom"].every(label => labels.has(label))) {
+      throw new Error("The cube must display all six labeled faces.");
     }
   } finally {
     if (settings) {
@@ -354,18 +440,9 @@ function runFBXBoneLimitTests() {
   try {
     const controller = new BoneControll(limited, getBoneLimits(limited, defaults));
     const range = slider => [Number(slider.input.min), Number(slider.input.max), slider.Get()];
-    if (!equal(range(controller.rotation[0]), [-30, 90, 90]) ||
-        !equal(range(controller.rotation[1]), [-180, 180, 0]) ||
-        !equal(range(controller.translation[1]), [-3, 7, 0]) ||
-        !equal(range(controller.translation[2]), [0, 14, 7]) ||
-        controller.spans.get(controller.rotation[0]).input.valueAsNumber !== 60) {
+    if (!equal(range(controller.translation[1]), [-3, 7, 0]) ||
+        !equal(range(controller.translation[2]), [0, 14, 7])) {
       throw new Error("Slider limits must use active FBX bounds, defaults, and preserve out-of-range poses.");
-    }
-    limited.transform.setRotation(20, 0, 0);
-    controller.setSliders();
-    if (!equal(range(controller.rotation[0]), [-30, 45, 20]) ||
-        controller.spans.get(controller.rotation[0]).input.valueAsNumber !== 37.5) {
-      throw new Error("Slider limits must return to the file bounds when the pose is in range.");
     }
     limited.transform.setTranslation(0, -10, 7);
     controller.setSliders();
@@ -392,17 +469,8 @@ function runFBXBoneLimitTests() {
       throw new Error("Bones at the same depth must retain their original order regardless of limits.");
     }
     const unbounded = new BoneControll(unlimited, getBoneLimits(unlimited, defaults));
-    if (!equal(range(unbounded.rotation[0]), [-180, 180, 0]) ||
-        !equal(range(unbounded.translation[0]), [-1, 1, 0])) {
-      throw new Error("Inactive limits must allow a full turn and move at least one unit.");
-    }
-    const rotation = controller.rotation[0];
-    rotation.input.addEventListener("input", () => controller.updateBone());
-    const rotationSpan = controller.spans.get(rotation).input;
-    rotationSpan.value = "10";
-    rotationSpan.dispatchEvent(new Event("change"));
-    if (!equal(range(rotation), [-2.5, 17.5, 17.5]) || limited.transform.rotation[0] !== 17.5) {
-      throw new Error("Editing an asymmetric range must keep its midpoint and clamp the bone.");
+    if (!equal(range(unbounded.translation[0]), [-1, 1, 0])) {
+      throw new Error("Inactive limits must allow movement of at least one unit.");
     }
     limited.properties.set("RotationMin", [50, -40, -50]);
     let failed = false;
@@ -595,6 +663,14 @@ function runFBXAnimationControlTests() {
     }
     animation.value = "0";
     animation.dispatchEvent(new Event("change"));
+    const cube = document.querySelector(".bone-rotation");
+    const rotation = bone.transform.rotation.slice();
+    cube.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    controls.update(10000);
+    if (button.textContent !== "Resume" || pose.value !== "custom" ||
+        equal(bone.transform.rotation, rotation)) {
+      throw new Error("Keyboard rotation during playback must pause and save the custom pose.");
+    }
     controls.dispose();
     if (!button.hidden || animation.value !== "None") {
       throw new Error("Disposing model controls must stop playback and hide the pause button.");

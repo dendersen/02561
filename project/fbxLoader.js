@@ -774,7 +774,7 @@ class FBX_unfoldProperty extends FBX_unfoldAction{
    */
   constructor(exactCount = true, count = 1, propertyType = FBX_property) {
     super();
-    this.exactCount = exactCount;
+    this.exactCount = exactCount; 
     this.count = count;
     this.propertyType = propertyType;
   }
@@ -1105,6 +1105,26 @@ class FBX_transform {
     return order;
   }
   /** @returns {FBXMatrix} */
+  getLocalRotationMatrix() {
+    return this.#rotation(this.rotation, this.#order());
+  }
+  /** @param {FBXMatrix} rotation @returns {this} */
+  setLocalRotationMatrix(rotation) {
+    const [a, b, c] = Array.from(this.#order(), axis => "XYZ".indexOf(axis));
+    // Lcl Rotation is R[c] * R[b] * R[a]; odd axis permutations flip the off-diagonal signs.
+    const sign = (b - a + 3) % 3 === 1 ? 1 : -1;
+    const sinB = Math.max(-1, Math.min(1, -sign * rotation[c][a]));
+    const angles = [0, 0, 0];
+    angles[b] = Math.asin(sinB);
+    if (Math.abs(sinB) < 1 - 1e-12) {
+      angles[a] = Math.atan2(sign * rotation[c][b], rotation[c][c]);
+      angles[c] = Math.atan2(sign * rotation[b][a], rotation[a][a]);
+    } else {
+      angles[a] = Math.atan2(-sign * rotation[b][c], rotation[b][b]);
+    }
+    return this.setRotation(angles.map(angle => angle * 180 / Math.PI));
+  }
+  /** @returns {FBXMatrix} */
   getMatrix() {
     const vector = (name, fallback) => this.#vector(name, fallback);
     const rotation = (values, order) => this.#rotation(values, order);
@@ -1147,20 +1167,7 @@ class FBX_transform {
     const pre = this.#rotation(this.#vector("PreRotation", [0, 0, 0]));
     const post = this.#rotation(this.#vector("PostRotation", [0, 0, 0]));
     const rotation = mult(transpose(pre), mult(linear, post));
-    const [a, b, c] = Array.from(this.#order(), axis => "XYZ".indexOf(axis));
-    // Lcl Rotation is R[c] * R[b] * R[a]; odd axis permutations flip the off-diagonal signs.
-    const sign = (b - a + 3) % 3 === 1 ? 1 : -1;
-    const sinB = Math.max(-1, Math.min(1, -sign * rotation[c][a]));
-    const angles = [0, 0, 0];
-    angles[b] = Math.asin(sinB);
-    if (Math.abs(sinB) < 1 - 1e-12) {
-      angles[a] = Math.atan2(sign * rotation[c][b], rotation[c][c]);
-      angles[c] = Math.atan2(sign * rotation[b][a], rotation[a][a]);
-    } else {
-      // Gimbal lock: only one combined angle is defined, so put it on the first axis.
-      angles[a] = Math.atan2(-sign * rotation[b][c], rotation[b][b]);
-    }
-    this.setRotation(angles.map(angle => angle * 180 / Math.PI)).setScale(scale);
+    this.setLocalRotationMatrix(rotation).setScale(scale);
     // Lcl Translation is the outermost factor, so it shifts the matrix column directly.
     const current = this.getMatrix();
     const translation = this.#vector("Lcl Translation", [0, 0, 0]);
