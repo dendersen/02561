@@ -10,7 +10,8 @@ async function main()
     device: device,
     format: canvasFormat,
   });
-  const wgslfile = "/p.wgsl";
+
+  const wgslfile = "../p.wgsl";
   const wgslcode = await fetch(wgslfile).then(r => r.text());
   const wgsl = device.createShaderModule({
     code: wgslcode
